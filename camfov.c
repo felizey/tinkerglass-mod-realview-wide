@@ -64,25 +64,41 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
  * unrelocated image: the first LOAD segment starts at 0x7000 (so a file offset f
  * is vaddr f + 0x7000) and the RW one at vaddr = file offset + 0x20000. */
 #define SENSOR_LIB      "libsensor_hi556.so"
-#define RX_WIDTH_AT     0x15c08u          /* ldrh w8, [x19, #0x6c] */
-#define RX_HEIGHT_AT    0x15c0cu          /* ldrh w9, [x19, #0x6e] */
-#define RX_WIDTH_OP     0x7940da68u
-#define RX_HEIGHT_OP    0x7940de69u
-/* _hi556_update_frame_timing, inlined into _hi556_set_mode: it writes the sensor's
- * line length and frame length from its own mode struct (+0x4c/+0x4e), overriding the
- * mode table. With a 1444-line readout the struct says 1134 frame lines (pixel clock /
- * (line length x 60 fps)), a frame shorter than the readout: the sensor then streams
- * lines across the frame boundary and the receiver reports REDUNDANT_LINE_ERR. */
-#define LLP_AT          0xe150u           /* ldrh w8, [x21, #0x4c] -> register 8 */
-#define FLL_AT          0xe288u           /* ldrh w8, [x21, #0x4e] -> register 6 */
-#define LLP_OP          0x79409aa8u
-#define FLL_OP          0x79409ea8u
-/* hi556_plat_config_mipi_rx reads the frame rate from the same struct (+0x54, in
- * milli-fps) and configures the receiver for it. The sensor now runs at half the
- * frame rate, so the receiver gets the matching number instead of 59.94. */
-#define RX_FPS_AT       0x15b8cu          /* ldr w8, [x19, #0x54] */
-#define RX_FPS_OP       0xb9405668u
-#define RX_FPS_MILLI    29970u
+/* sensor_hi556_readout_output_info_table, one 0xb0-byte entry. It is the single source
+ * for the MIPI receiver geometry (hi556_plat_config_mipi_rx) *and* for the readout
+ * info librcam hands to the VI (_hi556_imgsys_get_readout_info). Patching the two
+ * width/height pairs here - instead of the instructions that read them - is what
+ * makes the framework and the VI agree with the sensor. +0x54 is the MIPI data rate
+ * (877500 kbps/lane, 2 lanes), not a frame rate: leave it alone. */
+#define OUTPUT_INFO_AT  0x1bee0u
+#define OUTPUT_INFO_SZ  0xb0u
+#define OUTPUT_W_AT     (OUTPUT_INFO_AT + 0x6cu)
+#define OUTPUT_H_AT     (OUTPUT_INFO_AT + 0x6eu)
+#define OUTPUT_W2_AT    (OUTPUT_INFO_AT + 0x74u)
+#define OUTPUT_H2_AT    (OUTPUT_INFO_AT + 0x76u)
+#define OUTPUT_LINK_AT  (OUTPUT_INFO_AT + 0x54u)   /* for the log only */
+#define OUTPUT_NAME     "HI556_FULL_1920_814_26M"
+
+/* librcam.so carries the 0x50-byte sensor mode structs it passes to the sensor. Two
+ * copies (left/right), name inline at +0, readout mode at +0x40, pixel clock in kHz
+ * at +0x48, llp at +0x4c, fll at +0x4e. _hi556_get_frame_rate() recomputes the
+ * frame rate from +0x48/+0x4c/+0x4e, so patching the struct (not the code) gives the
+ * sensor, the receiver and librcam's own readout info the same 30 fps timing. */
+#define LIBRCAM_LIB     "librcam.so"
+/* The two A/B slots ship different librcam builds: the pair sits at 0x407274/0x4072d4
+ * on the running slot (2) and at 0x407384/0x4073e4 on the other. Each candidate is
+ * validated by name and fields before it is patched, so both builds are covered. */
+#define LIBRCAM_MODE_A0 0x407274u
+#define LIBRCAM_MODE_A1 0x4072d4u
+#define LIBRCAM_MODE_B0 0x407384u
+#define LIBRCAM_MODE_B1 0x4073e4u
+#define MODE_NAME       "HI556_FULL_1920_814_60FPS"
+#define MODE_PCLK_AT    0x48u
+#define MODE_LLP_AT     0x4cu
+#define MODE_FLL_AT     0x4eu
+#define MODE_PCLK       174200u           /* kHz, DJI's pixel clock */
+#define MODE_LLP_STOCK  2564u
+#define MODE_FLL_STOCK  1134u
 
 /* One {u16 reg, u16 value} pair of the sensor's single mode table. */
 struct mode_word {
@@ -123,6 +139,37 @@ static const struct mode_word MODE_1920X1444[] = {
     {0x0006, 0x3a8f8, 0x0474, 0x0814},
     {0x0a12, 0x3a958, 0x0780, 0x0780},
     {0x0a14, 0x3a988, 0x032e, 0x05a4},
+};
+
+/* The earliest place to downscale: the sensor's own 2x2 binning. 1296 x 722 is the
+ * binned 16:9 window (full 2592-wide FOV, a quarter of the pixels), so the ISP only
+ * has to scale 1296 x 722 to 1280 x 720 instead of cropping 2592 x 1444 and throwing
+ * three quarters of it away. Values from the public mainline HI556 mode table; DJI's
+ * analog/PLL values (0x0070/0x0074/0x0804/0x0a04) are left untouched. Experimental. */
+static const struct mode_word MODE_1296X722[] = {
+    {0x000c, 0x3a658, 0x0022, 0x0122},   /* binning_mode: 2x2 */
+    {0x0008, 0x3a688, 0x0a04, 0x0b00},   /* line_length_pck */
+    {0x005a, 0x3a6b8, 0x0202, 0x0404},
+    {0x0012, 0x3a6e8, 0x00dc, 0x000c},   /* x_addr_start */
+    {0x0018, 0x3a718, 0x0963, 0x0a33},   /* x_addr_end */
+    {0x0024, 0x3a7a8, 0x025d, 0x0122},
+    {0x002a, 0x3a7d8, 0x0262, 0x0127},
+    {0x0026, 0x3a808, 0x0264, 0x012a},   /* y_addr_start */
+    {0x002c, 0x3a838, 0x0592, 0x06cf},   /* y_addr_end */
+    {0x002e, 0x3a868, 0x1111, 0x3311},
+    {0x0030, 0x3a898, 0x1111, 0x3311},
+    {0x0032, 0x3a8c8, 0x1111, 0x3311},
+    {0x0006, 0x3a8f8, 0x0474, 0x0814},   /* frame_length_lines: 30 fps */
+    {0x0a12, 0x3a958, 0x0780, 0x0510},   /* x_output_size 1296 */
+    {0x0a14, 0x3a988, 0x032e, 0x02d2},   /* y_output_size 722 */
+    {0x090c, 0x3aaa8, 0x0e62, 0x09c0},
+    {0x090e, 0x3aad8, 0x0133, 0x0010},
+    {0x0914, 0x3abf8, 0xc10a, 0xc106},
+    {0x0916, 0x3ac28, 0x071f, 0x040e},
+    {0x0918, 0x3ac58, 0x0408, 0x0304},
+    {0x091a, 0x3ac88, 0x0c0d, 0x0708},
+    {0x091c, 0x3acb8, 0x0f09, 0x0e06},
+    {0x091e, 0x3ace8, 0x0a00, 0x0300},
 };
 
 /* The stock mode, unchanged: only the stream configs are touched (see g_lvh). */
@@ -199,14 +246,17 @@ struct geometry {
     const struct mode_word *words;
     unsigned n;
     uint16_t llp;          /* line length in pixels; 0 = keep the driver's */
-    uint16_t fll;          /* frame length in lines */
+    uint16_t fll;          /* frame length in lines; 0 = keep the driver's */
 };
 
 /* llp 2816 (the public register set's value for a 2592-wide readout) and fll 2068 give
- * 174 MHz / (2816 x 2068) = 29.9 fps, and a frame longer than the 1444-line readout. */
+ * 174 MHz / (2816 x 2068) = 29.9 fps, and a frame longer than the readout. The pair is
+ * written into librcam's mode struct, which is what the sensor, the receiver and
+ * librcam's own frame-rate calculation all read. */
 static const struct geometry GEOMETRIES[] = {
     {"stock", 1920, 814, MODE_STOCK, sizeof MODE_STOCK / sizeof MODE_STOCK[0], 0, 0},
     {"2592x1444", 2592, 1444, MODE_16X9, sizeof MODE_16X9 / sizeof MODE_16X9[0], 2816, 2068},
+    {"1296x722", 1296, 722, MODE_1296X722, sizeof MODE_1296X722 / sizeof MODE_1296X722[0], 2816, 2068},
     {"1920x814", 1920, 814, MODE_1920X814_CROP_OFF, sizeof MODE_1920X814_CROP_OFF / sizeof MODE_1920X814_CROP_OFF[0], 0, 0},
     {"1920x1080", 1920, 1080, MODE_1920X1080, sizeof MODE_1920X1080 / sizeof MODE_1920X1080[0], 0, 0},
     {"1920x1080-nocrop", 1920, 1080, MODE_1920X1080_NOCROP, sizeof MODE_1920X1080_NOCROP / sizeof MODE_1920X1080_NOCROP[0], 0, 0},
@@ -219,9 +269,11 @@ static int g_on;                       /* we run inside dji_camera3 and were ask
 static const struct geometry *g_geom;
 static char g_log_path[256];
 static int g_patched;                  /* the sensor library is already taken care of */
+static int g_lumap;                    /* librcam's mode structs are already patched */
+static int g_fail;                     /* a patch did not match: leave the camera stock */
 static int g_res = 1;                  /* serve the stream-group configs at the wide geometry */
-static int g_timing = 1;               /* override the driver's llp/fll (30 fps) */
-static int g_ports;                    /* patch the cam-info port table (off: see README) */
+static int g_timing = 1;               /* write llp/fll into librcam's mode struct (30 fps) */
+static int g_ports = 1;                /* patch the liveview port descriptors */
 static int g_lvh;                      /* liveview output height; 0 = leave the configs alone */
 static int g_fov = -1;                 /* "fov_ctrl" in the camera's default property tree; -1 = leave it */
 
@@ -322,7 +374,9 @@ static int is_camera_process(void) {
  * sensor library is already mapped it is patched right there. */
 static int g_ready;
 static int patch_sensor_lib(void);
+static int patch_librcam(void);
 static void patch_if_loaded(void);
+static void patch_librcam_if_loaded(void);
 
 static void ensure_init(void) {
     if (g_ready) return;
@@ -344,7 +398,7 @@ static void ensure_init(void) {
     const char *timing = getenv("CAMFOV_TIMING");
     if (timing && !strcmp(timing, "0")) g_timing = 0;
     const char *ports = getenv("CAMFOV_PORTS");
-    if (ports && !strcmp(ports, "1")) g_ports = 1;
+    if (ports && !strcmp(ports, "0")) g_ports = 0;
     const char *fov = getenv("CAMFOV_FOV");
     if (fov) g_fov = atoi(fov);
     const char *lvh = getenv("CAMFOV_LVH");
@@ -353,7 +407,8 @@ static void ensure_init(void) {
     if (log) snprintf(g_log_path, sizeof g_log_path, "%s", log);
     g_on = 1;
     logf_("camfov: %ux%u armed (pid %d, %s%s)", g_geom->w, g_geom->h, (int)getpid(),
-          g_res ? "" : "no configs, ", g_timing ? "30 fps" : "driver timing");
+          g_res ? "" : "no configs, ", g_timing ? "struct timing" : "driver timing");
+    patch_librcam_if_loaded();
     patch_if_loaded();
 }
 
@@ -450,58 +505,48 @@ static int find_lib(struct dl_phdr_info *info, size_t size, void *data) {
     return 1;
 }
 
-/* movz w<rd>, #imm */
-static uint32_t movz(unsigned rd, uint16_t imm) {
-    return 0x52800000u | ((uint32_t)imm << 5) | rd;
-}
-
 static int patch_sensor_lib(void) {
     struct find_ctx c = {0};
     dl_iterate_phdr(find_lib, &c);
     if (!c.base) { logf_("camfov: %s is loaded but not in the module list", SENSOR_LIB); return -1; }
 
-    const uint32_t *rw = (const uint32_t *)(c.base + RX_WIDTH_AT);
-    const uint32_t *rh = (const uint32_t *)(c.base + RX_HEIGHT_AT);
-    if (*rw != RX_WIDTH_OP || *rh != RX_HEIGHT_OP) {
-        logf_("camfov: receiver code at %#x/%#x is %#010x/%#010x, expected %#010x/%#010x: not patching",
-              RX_WIDTH_AT, RX_HEIGHT_AT, *rw, *rh, RX_WIDTH_OP, RX_HEIGHT_OP);
+    /* The output_info entry is the one structure the receiver (hi556_plat_config_mipi_rx)
+     * and librcam's readout info (_hi556_imgsys_get_readout_info) both read. Gate on its
+     * name and stock values; accept the target values too, so a second pass is a no-op. */
+    const char *name = (const char *)(c.base + OUTPUT_INFO_AT);
+    uint16_t *ow = (uint16_t *)(c.base + OUTPUT_W_AT);
+    uint16_t *oh = (uint16_t *)(c.base + OUTPUT_H_AT);
+    uint16_t *ow2 = (uint16_t *)(c.base + OUTPUT_W2_AT);
+    uint16_t *oh2 = (uint16_t *)(c.base + OUTPUT_H2_AT);
+    uint32_t link = *(const uint32_t *)(c.base + OUTPUT_LINK_AT);
+    uint16_t tw = (uint16_t)g_geom->w, th = (uint16_t)g_geom->h;
+    if (strcmp(name, OUTPUT_NAME) ||
+        !((ow[0] == 1920 || ow[0] == tw) && (oh[0] == 814 || oh[0] == th) &&
+          (ow2[0] == 1920 || ow2[0] == tw) && (oh2[0] == 814 || oh2[0] == th))) {
+        logf_("camfov: output_info at %#x is '%s' %ux%u/%ux%u, expected %s: not patching",
+              OUTPUT_INFO_AT, name, ow[0], oh[0], ow2[0], oh2[0], OUTPUT_NAME);
         return -1;
     }
-    /* Every table word is checked before anything is written: a mode table that is
-     * not the one these offsets came from means the whole set is suspect. */
+    /* Every mode word is checked before anything is written: a mode table that is not
+     * the one these offsets came from means the whole set is suspect. */
     for (unsigned i = 0; i < g_geom->n; i++) {
         const struct mode_word *m = &g_geom->words[i];
         const uint16_t *at = (const uint16_t *)(c.base + m->vaddr);
-        if (at[0] != m->reg || at[1] != m->stock) {
+        if (at[0] != m->reg || (at[1] != m->stock && at[1] != m->wide)) {
             logf_("camfov: mode table %#06x at %#x reads %#06x/%#06x, expected %#06x/%#06x: not patching",
                   m->reg, m->vaddr, at[0], at[1], m->reg, m->stock);
             return -1;
         }
     }
 
-    uint32_t wop = movz(8, (uint16_t)g_geom->w), hop = movz(9, (uint16_t)g_geom->h);
-    if (poke(c.base + RX_WIDTH_AT, &wop, sizeof wop, PROT_READ | PROT_EXEC) < 0 ||
-        poke(c.base + RX_HEIGHT_AT, &hop, sizeof hop, PROT_READ | PROT_EXEC) < 0) {
-        logf_("camfov: cannot write the receiver instructions: %s", strerror(errno));
-        return -1;
-    }
-    /* Frame timing: llp (only when the readout needs a longer line than the driver's)
-     * and fll, so that the frame is longer than the readout. */
-    struct { uint32_t at, op, want; uint16_t value; } timing[] = {
-        {LLP_AT, LLP_OP, movz(8, g_geom->llp), g_geom->llp},
-        {FLL_AT, FLL_OP, movz(8, g_geom->fll), g_geom->fll},
-        {RX_FPS_AT, RX_FPS_OP, 0x52800008u | (RX_FPS_MILLI << 5), g_geom->llp ? RX_FPS_MILLI : 0},
-    };
-    for (unsigned i = 0; g_timing && i < sizeof timing / sizeof timing[0]; i++) {
-        if (!timing[i].value) continue;
-        const uint32_t *at = (const uint32_t *)(c.base + timing[i].at);
-        if (*at != timing[i].op) {
-            logf_("camfov: timing code at %#x is %#010x, expected %#010x: not patching it",
-                  timing[i].at, *at, timing[i].op);
-            continue;
-        }
-        if (poke(c.base + timing[i].at, &timing[i].want, sizeof timing[i].want, PROT_READ | PROT_EXEC) < 0) {
-            logf_("camfov: cannot write the timing code at %#x: %s", timing[i].at, strerror(errno));
+    logf_("camfov: output_info before: %ux%u / %ux%u, link %u kbps/lane", ow[0], oh[0],
+          ow2[0], oh2[0], link);
+    if (ow[0] != tw || oh[0] != th || ow2[0] != tw || oh2[0] != th) {
+        if (poke(c.base + OUTPUT_W_AT, &tw, sizeof tw, PROT_READ) < 0 ||
+            poke(c.base + OUTPUT_H_AT, &th, sizeof th, PROT_READ) < 0 ||
+            poke(c.base + OUTPUT_W2_AT, &tw, sizeof tw, PROT_READ) < 0 ||
+            poke(c.base + OUTPUT_H2_AT, &th, sizeof th, PROT_READ) < 0) {
+            logf_("camfov: cannot write output_info geometry: %s", strerror(errno));
             return -1;
         }
     }
@@ -512,20 +557,83 @@ static int patch_sensor_lib(void) {
             return -1;
         }
     }
-    logf_("camfov: %s patched: receiver and mode table %s (%ux%u), llp %u, fll %u", SENSOR_LIB,
-          g_geom->name, g_geom->w, g_geom->h, g_geom->llp, g_geom->fll);
+    logf_("camfov: %s patched: output_info %ux%u / %ux%u, link %u, %u mode word(s), %s",
+          SENSOR_LIB, ow[0], oh[0], ow2[0], oh2[0], link, g_geom->n, g_geom->name);
     return 0;
 }
 
 /* The sensor library may already be mapped when ensure_init() first runs (a
  * dependency's constructor can dlopen it before ours runs); patch it then. */
+struct base_ctx { const char *suffix; uintptr_t base; };
+
+static int find_suffix(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct base_ctx *c = data;
+    const char *name = info->dlpi_name;
+    if (!name || !*name) return 0;
+    size_t n = strlen(name), want = strlen(c->suffix);
+    if (n < want || strcmp(name + n - want, c->suffix)) return 0;
+    c->base = (uintptr_t)info->dlpi_addr;
+    return 1;
+}
+
+/* librcam carries the 0x50-byte mode struct it hands to the sensor (two copies,
+ * left/right). Patch the timing fields, not the instructions that read them, so
+ * _hi556_get_frame_rate() reports the same frame rate the sensor runs at. */
+static int patch_librcam(void) {
+    struct base_ctx c = {LIBRCAM_LIB, 0};
+    dl_iterate_phdr(find_suffix, &c);
+    if (!c.base) return 1;                      /* not mapped yet; a later hook retries */
+
+    static const uint32_t mode_at[] = { LIBRCAM_MODE_A0, LIBRCAM_MODE_A1, LIBRCAM_MODE_B0, LIBRCAM_MODE_B1 };
+    unsigned found = 0;
+    for (unsigned i = 0; i < sizeof mode_at / sizeof mode_at[0]; i++) {
+        uint8_t *m = (uint8_t *)(c.base + mode_at[i]);
+        uint32_t pclk = *(uint32_t *)(m + MODE_PCLK_AT);
+        uint16_t llp = *(uint16_t *)(m + MODE_LLP_AT);
+        uint16_t fll = *(uint16_t *)(m + MODE_FLL_AT);
+        int stock = llp == MODE_LLP_STOCK && fll == MODE_FLL_STOCK;
+        int already = g_geom->fll && llp == g_geom->llp && fll == g_geom->fll;
+        if (strncmp((const char *)m, MODE_NAME, sizeof MODE_NAME)) continue;   /* not a mode struct in this slot */
+        if (pclk != MODE_PCLK || (!stock && !already)) {
+            logf_("camfov: librcam mode at %#x reads pclk %u llp %u fll %u, expected %u/%u/%u: not patching",
+                  mode_at[i], pclk, llp, fll, MODE_PCLK, MODE_LLP_STOCK, MODE_FLL_STOCK);
+            return -1;
+        }
+        if (g_timing && g_geom->fll && !already) {
+            uint16_t nllp = g_geom->llp ? g_geom->llp : llp;
+            if ((nllp != llp && poke(c.base + mode_at[i] + MODE_LLP_AT, &nllp, sizeof nllp, PROT_READ) < 0) ||
+                (g_geom->fll != fll && poke(c.base + mode_at[i] + MODE_FLL_AT, &g_geom->fll, sizeof g_geom->fll, PROT_READ) < 0)) {
+                logf_("camfov: cannot write librcam mode at %#x: %s", mode_at[i], strerror(errno));
+                return -1;
+            }
+        }
+        logf_("camfov: librcam mode at %#x timing %u/%u -> %u/%u (pclk %u, 30 fps target %s)",
+              mode_at[i], llp, fll, *(uint16_t *)(m + MODE_LLP_AT), *(uint16_t *)(m + MODE_FLL_AT),
+              pclk, g_timing ? "on" : "off");
+        found++;
+    }
+    if (!found) {
+        logf_("camfov: no librcam mode struct matched in %s: not patching", LIBRCAM_LIB);
+        return -1;
+    }
+    return 0;
+}
+
+static void patch_librcam_if_loaded(void) {
+    if (!g_on || g_lumap || g_fail) return;
+    int r = patch_librcam();
+    if (r == 0) g_lumap = 1;
+    else if (r < 0) { g_fail = 1; logf_("camfov: librcam patch did not match; leaving the camera stock"); }
+}
+
 static void patch_if_loaded(void) {
-    if (!g_on || g_patched) return;
+    if (!g_on || g_patched || g_fail) return;
     struct find_ctx c = {0};
     dl_iterate_phdr(find_lib, &c);
     if (!c.base) return;
     g_patched = 1;
-    if (patch_sensor_lib() < 0) g_patched = 0;
+    if (patch_sensor_lib() < 0) { g_patched = 0; g_fail = 1; }
 }
 
 /* ---- the stream-group configs ------------------------------------------ */
@@ -637,7 +745,12 @@ static int memfd_of(const char *data, size_t len) {
 
 /* Shared by the three file hooks: the rewritten config's fd for `path`, or -1. */
 static int serve_config(const char *path) {
-    if (!g_on || !path) return -1;
+    if (!g_on) return -1;
+    /* librcam is DT_NEEDED (not dlopen'ed), so retry here: the first config read
+     * always happens after it is mapped and before the first sensor mode set. */
+    patch_librcam_if_loaded();
+    patch_if_loaded();
+    if (g_fail || !path) return -1;
     size_t len = 0;
     char *text = NULL;
     if (g_res && is_stream_group(path)) text = wide_text(path, &len);
@@ -712,60 +825,51 @@ __attribute__((visibility("default"))) int __open_2(const char *path, int flags)
 
 /* ---- the camera-info plugin's port tables ------------------------------ */
 
-/* The VI's per-stream format comes from these tables, not (only) from the stream
- * group's `res`: with the sensor and the receiver on 2592 x 1444 the VI still takes
- * one frame and then nothing (vdev<bout0> poll timeouts), which is what a 1920-wide
- * port table against a 2592-wide frame looks like. Offsets are for this build; the
- * pre-patch value is checked, so another build is left alone. */
+/* The liveview port-info structs are 1680-byte tables of 0x50-byte port descriptors.
+ * Only some slots are populated in a given variant, and each descriptor is
+ * {u32 valid=1; u16 pad; u16 width=1920; u16 height=814; u16 pad; ...}. Scan for that
+ * pattern (rather than a fixed offset, which missed the second descriptor and the
+ * single-still variant) and set both fields. This is ISP port metadata, a consistency
+ * patch; the geometry the VI is told comes from the sensor output_info table. */
 #define CAMINFO_LIB "libdcam_cam_info_e3t_zv902.so"
-#define PORT_W 0xe2u
-#define PORT_H 0xe4u
+#define PORT_STRUCT_SZ 1680u
 static const struct { const char *name; uint32_t vaddr; } HI556_PORTS[] = {
     {"left_still_16x9_liveview", 0x20e98u},
     {"left_single_still_16x9_liveview", 0x21528u},
     {"right_still_16x9_liveview", 0x21bb8u},
-    {"left_still_1920x1080", 0x20178u},
-    {"right_still_1920x1080", 0x20808u},
-    {"left_recording_1080p_p60", 0x22248u},
-    {"right_recording_1080p_p60", 0x228d8u},
 };
-
-struct base_ctx { const char *suffix; uintptr_t base; };
-
-static int find_suffix(struct dl_phdr_info *info, size_t size, void *data) {
-    (void)size;
-    struct base_ctx *c = data;
-    const char *name = info->dlpi_name;
-    if (!name || !*name) return 0;
-    size_t n = strlen(name), want = strlen(c->suffix);
-    if (n < want || strcmp(name + n - want, c->suffix)) return 0;
-    c->base = (uintptr_t)info->dlpi_addr;
-    return 1;
-}
 
 static void patch_port_info(void) {
     struct base_ctx c = {CAMINFO_LIB, 0};
     dl_iterate_phdr(find_suffix, &c);
     if (!c.base) return;                                   /* not loaded (yet) */
-    unsigned done = 0, skipped = 0;
+    uint16_t w = (uint16_t)g_geom->w, h = (uint16_t)g_geom->h;
+    unsigned done = 0, tables = 0;
     for (unsigned i = 0; i < sizeof HI556_PORTS / sizeof HI556_PORTS[0]; i++) {
-        uint16_t *at = (uint16_t *)(c.base + HI556_PORTS[i].vaddr);
-        if (at[PORT_W / 2] != 1920 || at[PORT_H / 2] != 814) { skipped++; continue; }
-        uint16_t w = (uint16_t)g_geom->w, h = (uint16_t)g_geom->h;
-        if (poke_mem((uintptr_t)&at[PORT_W / 2], &w, sizeof w) < 0 ||
-            poke_mem((uintptr_t)&at[PORT_H / 2], &h, sizeof h) < 0) {
-            logf_("camfov: cannot write port table %s: %s", HI556_PORTS[i].name, strerror(errno));
-            skipped++;
-            continue;
+        uint8_t *base = (uint8_t *)(c.base + HI556_PORTS[i].vaddr);
+        unsigned n = 0;
+        for (unsigned o = 0; o + 12 <= PORT_STRUCT_SZ; o += 4) {
+            const uint32_t valid = *(const uint32_t *)(base + o);
+            const uint16_t *f = (const uint16_t *)(base + o + 4);
+            if (valid != 1 || f[0] != 0 || f[1] != 1920 || f[2] != 814 || f[3] != 0) continue;
+            if (poke_mem((uintptr_t)&f[1], &w, sizeof w) < 0 ||
+                poke_mem((uintptr_t)&f[2], &h, sizeof h) < 0) {
+                logf_("camfov: cannot write port %s +%#x: %s", HI556_PORTS[i].name, o, strerror(errno));
+                continue;
+            }
+            n++;
         }
-        done++;
+        if (n) tables++;
+        done += n;
     }
-    logf_("camfov: %s: %u port table(s) at %ux%u, %u left as they were", CAMINFO_LIB, done,
-          g_geom->w, g_geom->h, skipped);
+    logf_("camfov: %s: %u descriptor(s) in %u liveview table(s) at %ux%u", CAMINFO_LIB, done,
+          tables, g_geom->w, g_geom->h);
 }
 
 static void after_load(const char *name) {
-    if (!g_on) return;
+    if (!g_on || g_fail) return;
+    patch_librcam_if_loaded();
+    if (g_fail) return;
     if (!name) { logf_("camfov: dlopen(NULL)"); return; }
     if (strstr(name, "sensor") || strstr(name, "cam_info")) logf_("camfov: load %s", name);
     size_t n = strlen(name);

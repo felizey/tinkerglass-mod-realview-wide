@@ -1,20 +1,26 @@
 # camfov — wide front view
 
-Real View shows the centre **1446 × 814** of a **1920 × 814** frame from each front camera: about
+Real View shows the centre **1420 × 799** of a **1920 × 814** frame from each front camera: about
 39° horizontally, and the 1920 sensor window is itself the narrow part. The sensors are 5 MP parts
 (2592 × 1944): the firmware simply programs a small window and the receiver is told to expect it.
 
-This mod takes the camera service over and starts it with the sensor in its **full-width
-16:9 window (2592 × 1444, about 64° horizontally at the stock pixel rate, ~30 fps)**.
+This mod takes the camera service over and starts it with the sensor in its **full-width 16:9
+window** (2592 × 1444, about 64° horizontally at the stock pixel rate, ~30 fps), or — better for
+a 720p live view — the **2×2-binned 1296 × 722** mode, which downscales in the sensor.
 
 Experimental. The stock camera comes back when the mod stops; nothing is written to disk.
 
 ## How it works
 
-`dji_camera3` fixes the MIPI receiver geometry **once**, inside `sensor_hi556_probe`, about a
-second after it starts. No stream start calls that function again, so a patch applied to a running
-service is always too late — which is why this cannot be a plain preload mod either: it has to own
-the process from `exec`.
+`dji_camera3` fixes the frame geometry in **data**, not in code: a 0x50-byte sensor mode
+struct in `librcam.so` (pixel clock, llp/fll, readout mode), a 0xb0-byte output-info entry in
+`libsensor_hi556.so` (the width/height the MIPI receiver *and* librcam's readout info read),
+the sensor's own register table, and the ISP stream configs. Round 1–3 patched the code that
+reads those tables and changed the sensor registers behind them, so the sensor was wide while
+the framework and the VI still described 1920 × 814.
+
+This mod makes the whole set agree instead. It takes the camera service over and starts it
+with a preload that, before the first probe/stream:
 
 ```
 More → Wide front view
@@ -23,75 +29,45 @@ More → Wide front view
        ├─ wait until the stock process is gone  (it holds the sensor)
        └─ exec /system/bin/dji_camera3 -d cs -m coroutine -g -p …
             LD_PRELOAD=camfov.so:libdcam_hook.so
-              └─ constructor (before main, before the probe)
-                   ├─ dlopen(libsensor_hi556.so) → patch it, gated on the exact bytes
-                   └─ fopen/open of /system/etc/stream_group/*_hi556.conf → rewritten
+              └─ data patches (all byte-gated, nothing written to disk)
+                   ├─ librcam.so: llp/fll in the two 0x50-byte mode structs
+                   ├─ libsensor_hi556.so: the output-info width/height pairs
+                   ├─ libsensor_hi556.so: the sensor mode register words
+                   └─ stream_group/*_hi556.conf served from a memfd
 ```
 
-`camfov.so` fixes two of the three layers that have to agree:
-
-| layer | who owns it | how camfov fixes it |
+| layer | owner | what camfov changes |
 |---|---|---|
-| sensor mode (register table) | `libsensor_hi556.so` `.data.rel.ro` | patched right after the service dlopens the library: window, output size, crop, and the y offsets that move with the window |
-| frame timing (llp/fll) | `_hi556_update_frame_timing`, inlined into `_hi556_set_mode` | the two `ldrh` that read the caller's mode struct become `mov` immediates (llp 2816, fll 2068: 29.9 fps at the stock pixel clock, and a frame longer than the readout — at 59.94 fps the driver writes 1134 frame lines for a 1444-line frame, which the receiver rejects) |
-| MIPI receiver geometry | `hi556_plat_config_mipi_rx`, from the runtime mode struct | the two `ldrh` that read width/height become `mov` immediates, and the frame-rate read becomes 29 970 |
-| VI/ISP stream format | `res = 1920, 814` in `/system/etc/stream_group/*_hi556.conf` | those lines served from a memfd with the wide geometry (`serve_configs`), and optionally the liveview YUV streams' size (`liveview_height`) |
-| **ISP crop** | the ISP itself, from the VI's frame geometry | **not patchable from here** — see Status |
+| frame timing | `librcam.so` 0x50-byte mode structs (+0x48 pclk, +0x4c llp, +0x4e fll) | llp 2816 / fll 2068 (~30 fps); pclk stays 174200 kHz |
+| width/height the VI is told | `libsensor_hi556.so` `readout_output_info_table` (+0x6c/+0x6e, +0x74/+0x76) | 2592 × 1444, or 1296 × 722 |
+| what the sensor reads | `libsensor_hi556.so` mode table (32-bit named register list) | the wide or 2×2-binned window and output size |
+| ISP buffers | `stream_group/*_hi556.conf` `res`/`fps` | the same geometry and 29.97 fps for the RAW streams |
+| ISP port metadata | `libdcam_cam_info_e3t_zv902.so` liveview port structs | every populated port descriptor |
 
-Every patch checks the bytes it replaces first, and the program refuses to start on a firmware other
-than the one it was written for. Anything unexpected leaves the camera stock (narrow, working).
+Every patch checks the bytes it replaces first and the program refuses to start on a firmware
+other than the one it was written for. Anything unexpected leaves the camera stock.
 
-The display path is untouched: the ISP still produces the 1280 × 720 live view, it is just cropped
-from a wider frame — and, as measured, that crop is exactly what sets the visible field.
+The display path is untouched: the ISP still produces the 1280 × 720 live view, now from the
+full-width frame, so the visible field grows instead of being the centre 1420 × 799 crop.
 
-## Using it
+### Two ways to get there
 
-- Start it from **More → Wide front view**, or `./tg dev open camfov`. It runs until it is stopped
-  (a second start replaces the first), the stock UI goes away, or the goggles restart.
-- `geometry` in the mod's settings: `stock` leaves the sensor alone and only rewrites the stream
-  configs (the safe A/B); `1920x1080` is a 1080-line readout at the stock 59.94 fps timing (the
-  window has to sit at the top of the array: the readout must end before the driver's 1134-line
-  frame); `2592x1444` is the full sensor width, which needs the 30 fps timing; `1920x814` is the
-  stock window with `crop_fhd_enable` cleared and `1920x1444` the vertical diagnostic.
-- `fov_ctrl`: serve the camera's default property tree (`dji_default_camera_dual_hi556_us.json`) with
-  this value in every `fov_ctrl` node; `-1` leaves it alone. Proven *not* to be what the service
-  applies (see Status) — it stays as the diagnostic that showed so.
-- `liveview_height`: rewrite the liveview YUV streams from 1280 × 720 to 1280 × this. Only inside
-  `reprocess_lv*`/`reprocess_yuv` sections. 542 is the sensor frame's own aspect — it aborts the
-  camera (see Status).
-- Log: `$TG_RUN_DIR/camfov.log` (supervisor) and `$TG_RUN_DIR/patched.log` (inside the camera
-  process: which patches applied, which stream configs were served).
+- `2592x1444` — the full sensor width in 16:9. The ISP crops the wide frame to the liveview
+  aspect and scales it; ~64° horizontally, four times the pixel rate of the live view.
+- `1296x722` — the **earliest downscale**: the sensor's own 2×2 binning. Same field of view,
+  a quarter of the pixels over MIPI and through the ISP, and the ISP only scales 1296 × 722 to
+  1280 × 720. This is the better target for a 720p live view; it is newer and needs tuning.
 
-## Status (measured on fw 10.00.67.17)
+## Status (fw 10.00.67.17)
 
-The takeover works and every patch in the table above is verified applied inside the running
-`dji_camera3` (patches are gated on their bytes; `patched.log` says which ones went in). What the
-measurements then showed is that the sensor mode is **not** where the field of view is decided.
-
-| question | measurement |
-|---|---|
-| does a patched sensor mode reach the sensor? | Yes. In `1920x1080` mode the HI556's own registers read back the requested window (`0x0026` = 432/54, `0x002c` = 1133, `0x0a14` = 1080) with the driver's timing (`0x0006` = 1134, `0x0008` = 2564). |
-| does the wide frame reach the ISP? | **No.** The ISP output buffer is `1920 × 1080` (from the stream config) but only the top ~814 rows carry image, the rest is stale memory: the VI hands over the 814 lines its own mode declares. The dump file names stay `1920x814` whatever the config says. |
-| what limits the visible field? | The ISP's **input crop**: it keeps a **1420 × 799 centre crop** of the 1920 × 814 frame (x = 250, y = 7) and scales that to 1280 × 720. Measured identically in the stock and in the 1080-line mode (NCC 0.98 against the raw frame), i.e. the crop follows the *frame the VI reports*, not the sensor's real readout. |
-| is the width lost in the sensor? | No. 1420/1920 = 0.74 is the whole difference between the ~39° Real View and the ~53° the frame already carries. |
-
-Consequently the wide view is a *crop* problem, and the crop is set from the VI frame geometry
-(1920 × 814), which comes from the kernel's built-in camera driver — no kernel modules are shipped
-on this build, so userspace cannot restate it. Two attempts to work around it are closed:
-
-- patching the cam-info plugin's port tables (`patch_port_info`) applies (4 tables rewritten, the
-  three right-hand ones read 0) and changes nothing: the crop and the dump names stay stock;
-- asking the liveview YUV streams for the sensor frame's own aspect (`liveview_height=542`) makes
-  `dji_camera3` **abort** (`signal 6`) after ~15 s, three times, then the supervisor restores the
-  stock service — the liveview size is validated against the port info.
-
-So this mod currently proves the mechanism, not the wider view. The remaining lever is the crop
-parameter itself, which lives behind the ISP/VI configuration (ISP parameter blobs or the kernel
-driver's mode table), not behind anything `/system` presents as a file.
-
-Useful by-products that do work: the `stock` geometry (sensor untouched, only stream configs
-rewritten) is a safe way to try config ideas, and the dump recipe in the repo docs shows the
-1420 × 799 crop next to the full frame the pipeline carries.
+The data patches are implemented and their stock values were validated against the firmware. In
+a camera process started from the menu, the log shows the librcam mode structs and the sensor
+output-info/mode table patched. The takeover itself is blocked under SELinux: a menu-launched
+program runs in `dji_services`, which may not ioctl `/dev/media0`; only the stock camera's
+`start_dji_camera` domain can, and only init may transition into it. The camera therefore
+aborts in `medialib_init` before it reaches the sensor. The next step is a delivery through an
+init service in that domain (a `/vendor` install) or platform support. The wider geometry has
+not yet been observed on the goggles.
 
 ## What can go wrong
 

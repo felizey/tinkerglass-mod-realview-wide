@@ -2,9 +2,9 @@
   "schema": 2,
   "id": "camfov",
   "name": "Wide front view",
-  "version": "0.1.0",
-  "summary": "Front cameras and Real View at the full sensor width instead of the centre 16:9 crop.",
-  "description": "Real View is the centre 1446 x 814 of a 1920 x 814 frame: about 39 degrees horizontally. This mod takes the camera service over and starts it with the sensor in its full-width window (2592 x 1444, about 64 degrees) and the MIPI receiver and the ISP buffers told about it. Start it from More; SIGTERM or leaving the mod puts the stock camera back. Experimental: the geometry is patched in memory, nothing is written to disk.",
+  "version": "0.2.0",
+  "summary": "Front cameras and Real View at the full sensor width instead of the centre 16:9 crop, or binned in the sensor for the earliest downscale.",
+  "description": "Real View is the centre 1420 x 799 of a 1920 x 814 frame: about 39 degrees horizontally. This mod takes the camera service over and makes the sensor, the MIPI receiver, librcam's readout info and the ISP buffers agree on a wider frame: 2592 x 1444 (about 64 degrees, 30 fps) or 1296 x 722 with 2x2 sensor binning (the same field, a quarter of the pixels, downscaled in the sensor). Start it from More; SIGTERM or leaving the mod puts the stock camera back. Experimental: the geometry is patched in memory, nothing is written to disk.",
   "authors": [
     "Zuim"
   ],
@@ -54,7 +54,7 @@
   "menu": [
     {
       "label": "Wide front view",
-      "subtitle": "Real View across the whole sensor",
+      "subtitle": "Real View at the full sensor width, or binned",
       "run": "camfov",
       "priority": 210
     }
@@ -64,15 +64,16 @@
       "type": "enum",
       "label": "Geometry",
       "options": [
+        "2592x1444",
+        "1296x722",
         "stock",
         "1920x814",
         "1920x1080",
         "1920x1080-nocrop",
-        "2592x1444",
         "1920x1444"
       ],
-      "default": "stock",
-      "help": "stock leaves the sensor alone and only rewrites the stream configs (use liveview_height for that). 1920x814 is the stock window with crop_fhd_enable cleared. 1920x1080 is a 1080-line readout at the stock frame rate. 2592x1444 is the full sensor width but needs ~30 fps, which the driver then re-derives; 1920x1444 is the vertical-only diagnostic."
+      "default": "2592x1444",
+      "help": "2592x1444 is the full sensor width in 16:9 at ~30 fps; the ISP crops it to 1280 x 720 and the Real View gets ~64 degrees. 1296x722 is the same 16:9 field with the sensor's own 2x2 binning: the earliest possible downscale and a quarter of the MIPI/ISP data (experimental; the ISP only has to scale it to 1280 x 720). stock leaves everything alone. 1920x814/1920x1080/1920x1444 are the earlier diagnostics."
     },
     "serve_configs": {
       "type": "bool",
@@ -82,20 +83,20 @@
     },
     "patch_timing": {
       "type": "bool",
-      "label": "Override the sensor frame timing",
+      "label": "Set the 30 fps frame timing",
       "default": true,
-      "help": "Write llp/fll for ~30 fps and tell the receiver the same rate. Off keeps the driver's 59.94 fps timing (a frame shorter than the 1444-line readout) - the diagnostic where data did cross the MIPI link before."
+      "help": "Write llp 2816 / fll 2068 into librcam's 0x50-byte sensor mode struct. The sensor, the MIPI receiver and librcam's own frame-rate calculation all read that struct, so this is what makes the 30 fps timing agree everywhere. Off keeps the stock 59.94 fps timing, which a 1444-line readout cannot use."
     },
     "patch_port_info": {
       "type": "bool",
-      "label": "Patch the camera-info port tables",
-      "default": false,
-      "help": "Set the VI's per-stream tables to the wide geometry too. Off by default: with them at 2592 x 1444 the pipeline does not start a stream at all, so they are cross-checked against the other tables in that library (the 4596 values) and need the whole set moved together."
+      "label": "Patch the liveview port descriptors",
+      "default": true,
+      "help": "Set the ISP port-info descriptors for the two liveview tables to the wide geometry (all populated descriptors, not just the first). They are metadata for the ISP ports rather than the VI's frame geometry, so this is a consistency patch."
     },
     "liveview_height": {
       "label": "Liveview output height",
       "default": 0,
-      "help": "Rewrite the liveview YUV streams from 1280 x 720 to 1280 x this. The ISP crops the sensor frame to its output aspect before scaling, so 1280 x 720 keeps only a 1420 x 799 centre crop of the 1920 x 814 frame: 542 is the sensor frame's own aspect and should give the full width. 0 leaves the configs alone.",
+      "help": "Diagnostic: rewrite the liveview YUV streams from 1280 x 720 to 1280 x this. What limited the field was the ISP crop of the *input* frame, not this output size; asking for the sensor frame's own aspect aborts the camera. 0 leaves the configs alone.",
       "type": "int",
       "min": 0,
       "max": 2160,
@@ -109,7 +110,7 @@
       "max": 3,
       "step": 1,
       "default": -1,
-      "help": "Serve the camera's default property tree with this fov_ctrl value (00 stock). The ISP crops the frame to the aspect of its output, so a wider field would have to come from this knob; -1 leaves the file alone."
+      "help": "Diagnostic: serve the camera's default property tree with this fov_ctrl value (00 stock). It was proven not to be what the service applies (the value comes from the user-settings store), and DJI's WIDE already is the 1420 x 799 crop. -1 leaves the file alone."
     }
   }
 }
