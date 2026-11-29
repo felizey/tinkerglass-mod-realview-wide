@@ -152,11 +152,14 @@ static int g_ports;                    /* patch the cam-info port tables (off: s
 
 static void logf_(const char *fmt, ...) {
     if (!g_log_path[0]) return;
-    char line[256];
+    char line[300];
+    int pre = snprintf(line, sizeof line, "[%d] ", (int)getpid());
+    if (pre < 0) return;
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(line, sizeof line - 2, fmt, ap);
+    int n = vsnprintf(line + pre, sizeof line - (size_t)pre - 2, fmt, ap);
     va_end(ap);
+    n += pre;
     if (n < 0) return;
     if (n > (int)sizeof line - 2) n = (int)sizeof line - 2;
     line[n++] = '\n';
@@ -312,7 +315,7 @@ static uint32_t movz(unsigned rd, uint16_t imm) {
 static int patch_sensor_lib(void) {
     struct find_ctx c = {0};
     dl_iterate_phdr(find_lib, &c);
-    if (!c.base) return -1;                                  /* not this sensor: nothing to do */
+    if (!c.base) { logf_("camfov: %s is loaded but not in the module list", SENSOR_LIB); return -1; }
 
     const uint32_t *rw = (const uint32_t *)(c.base + RX_WIDTH_AT);
     const uint32_t *rh = (const uint32_t *)(c.base + RX_HEIGHT_AT);
@@ -598,9 +601,10 @@ static void patch_port_info(void) {
 }
 
 static void after_load(const char *name) {
-    if (!g_on || !name) return;
+    if (!g_on) return;
+    if (!name) { logf_("camfov: dlopen(NULL)"); return; }
+    if (strstr(name, "sensor") || strstr(name, "cam_info")) logf_("camfov: load %s", name);
     size_t n = strlen(name);
-    if (!g_ports) return;
     if (!g_patched) {
         size_t want = strlen(SENSOR_LIB);
         if (n >= want && !strcmp(name + n - want, SENSOR_LIB)) {
@@ -609,6 +613,7 @@ static void after_load(const char *name) {
             return;
         }
     }
+    if (!g_ports) return;
     size_t want = strlen(CAMINFO_LIB);
     if (n >= want && !strcmp(name + n - want, CAMINFO_LIB)) patch_port_info();
 }
