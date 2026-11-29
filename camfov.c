@@ -577,6 +577,66 @@ static int find_suffix(struct dl_phdr_info *info, size_t size, void *data) {
     return 1;
 }
 
+/* Port records: {u32 valid=1; u16 pad; u16 width; u16 height; u16 pad}, 42 copies in
+ * librcam's .data and 42 in the cam-info plugin. Two sizes appear: the 1920x814
+ * sensor output and the 1280x720 liveview output. They are the port geometry the
+ * framework validates the stream against, so they follow the selected mode. */
+#define CAMINFO_LIB "libdcam_cam_info_e3t_zv902.so"
+#define PORT_REC_SENSOR 0u
+#define PORT_REC_LV     1u
+static const uint8_t PORT_RECS[2][12] = {
+    {1, 0, 0, 0, 0, 0, 0x80, 0x07, 0x2e, 0x03, 0, 0},   /* 1920 x 814 */
+    {1, 0, 0, 0, 0, 0, 0x00, 0x05, 0xd0, 0x02, 0, 0},   /* 1280 x 720 */
+};
+
+struct port_scan { const char *suffix; unsigned seen[2], done[2]; int found; };
+
+static void scan_segment(struct port_scan *s, uintptr_t start, size_t size) {
+    for (size_t o = 0; o + sizeof PORT_RECS[0] <= size; o += 2) {
+        for (unsigned k = 0; k < 2; k++) {
+            if (memcmp((const void *)(start + o), PORT_RECS[k], sizeof PORT_RECS[k])) continue;
+            uint16_t *w = (uint16_t *)(start + o + 6), *h = (uint16_t *)(start + o + 8);
+            uint16_t nw = k == PORT_REC_SENSOR ? (uint16_t)g_geom->w : 1280;
+            uint16_t nh = k == PORT_REC_SENSOR ? (uint16_t)g_geom->h : (uint16_t)g_lvh;
+            if (k == PORT_REC_LV && !g_lvh) break;          /* liveview height not requested */
+            if (*w == nw && *h == nh) { s->done[k]++; break; }   /* already patched */
+            if (k == PORT_REC_SENSOR ? (*w != 1920 || *h != 814) : (*w != 1280 || *h != 720)) break;
+            s->seen[k]++;
+            if (poke_mem((uintptr_t)w, &nw, sizeof nw) == 0 &&
+                poke_mem((uintptr_t)h, &nh, sizeof nh) == 0) s->done[k]++;
+            break;
+        }
+    }
+}
+
+static int scan_ports_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct port_scan *s = data;
+    const char *name = info->dlpi_name;
+    if (!name || !*name) return 0;
+    size_t n = strlen(name), want = strlen(s->suffix);
+    if (n < want || strcmp(name + n - want, s->suffix)) return 0;
+    for (unsigned i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        if (p->p_type != PT_LOAD || (p->p_flags & PF_X) || p->p_memsz < 4096) continue;
+        scan_segment(s, (uintptr_t)info->dlpi_addr + p->p_vaddr, (size_t)p->p_memsz);
+    }
+    s->found = 1;
+    return 1;
+}
+
+static void patch_port_records(const char *suffix) {
+    struct port_scan s = {suffix, {0, 0}, {0, 0}, 0};
+    dl_iterate_phdr(scan_ports_cb, &s);
+    if (!s.found) return;
+    if (s.seen[PORT_REC_SENSOR] || s.done[PORT_REC_SENSOR])
+        logf_("camfov: %s sensor port records %u/%u at %ux%u", suffix,
+              s.done[PORT_REC_SENSOR], s.seen[PORT_REC_SENSOR], g_geom->w, g_geom->h);
+    if (s.seen[PORT_REC_LV] || s.done[PORT_REC_LV])
+        logf_("camfov: %s liveview port records %u/%u at 1280x%d", suffix,
+              s.done[PORT_REC_LV], s.seen[PORT_REC_LV], g_lvh);
+}
+
 /* librcam carries the 0x50-byte mode struct it hands to the sensor (two copies,
  * left/right). Patch the timing fields, not the instructions that read them, so
  * _hi556_get_frame_rate() reports the same frame rate the sensor runs at. */
@@ -617,6 +677,7 @@ static int patch_librcam(void) {
         logf_("camfov: no librcam mode struct matched in %s: not patching", LIBRCAM_LIB);
         return -1;
     }
+    if (g_ports) patch_port_records(LIBRCAM_LIB);
     return 0;
 }
 
@@ -654,8 +715,10 @@ static void rewrite_line(char *out, size_t *o, const char *line, size_t len, siz
     int n = -1;
     if (body == sizeof RES_STOCK - 1 && !memcmp(p, RES_STOCK, sizeof RES_STOCK - 1))
         n = snprintf(buf, sizeof buf, "res = %u, %u", g_geom->w, g_geom->h);
-    else if (lv && g_lvh && body == sizeof RES_LV - 1 && !memcmp(p, RES_LV, sizeof RES_LV - 1))
+    else if (lv && g_lvh && body == sizeof RES_LV - 1 && !memcmp(p, RES_LV, sizeof RES_LV - 1)) {
         n = snprintf(buf, sizeof buf, "res = 1280, %d", g_lvh);
+        logf_("camfov: liveview res line -> 1280x%d", g_lvh);
+    }
     memcpy(out + *o, line, lead);
     *o += lead;
     if (n > 0) {
@@ -708,7 +771,9 @@ static char *wide_text(const char *path, size_t *out_len) {
         while (lead < len && (in[i + lead] == ' ' || in[i + lead] == '\t')) lead++;
         size_t body = len - lead;
         if (body > 2 && in[i + lead] == '[') {
-            lv_section = strstr(in + i + lead, "reprocess_lv") ? 1 : 0;
+            /* the liveview YUV sections are the `:liveview` one and the `reprocess_lv*`
+             * ones; `video_encoded`/`nail_picked_yuv` keep their 16:9 size. */
+            lv_section = (strstr(in + i + lead, ":liveview") || strstr(in + i + lead, "reprocess_lv")) ? 1 : 0;
         }
         rewrite_line(out, &o, in + i, len, lead, body, lv_section);
         if (end < got) out[o++] = '\n';
@@ -823,49 +888,6 @@ __attribute__((visibility("default"))) int __open_2(const char *path, int flags)
     return real ? real(path, flags) : -1;
 }
 
-/* ---- the camera-info plugin's port tables ------------------------------ */
-
-/* The liveview port-info structs are 1680-byte tables of 0x50-byte port descriptors.
- * Only some slots are populated in a given variant, and each descriptor is
- * {u32 valid=1; u16 pad; u16 width=1920; u16 height=814; u16 pad; ...}. Scan for that
- * pattern (rather than a fixed offset, which missed the second descriptor and the
- * single-still variant) and set both fields. This is ISP port metadata, a consistency
- * patch; the geometry the VI is told comes from the sensor output_info table. */
-#define CAMINFO_LIB "libdcam_cam_info_e3t_zv902.so"
-#define PORT_STRUCT_SZ 1680u
-static const struct { const char *name; uint32_t vaddr; } HI556_PORTS[] = {
-    {"left_still_16x9_liveview", 0x20e98u},
-    {"left_single_still_16x9_liveview", 0x21528u},
-    {"right_still_16x9_liveview", 0x21bb8u},
-};
-
-static void patch_port_info(void) {
-    struct base_ctx c = {CAMINFO_LIB, 0};
-    dl_iterate_phdr(find_suffix, &c);
-    if (!c.base) return;                                   /* not loaded (yet) */
-    uint16_t w = (uint16_t)g_geom->w, h = (uint16_t)g_geom->h;
-    unsigned done = 0, tables = 0;
-    for (unsigned i = 0; i < sizeof HI556_PORTS / sizeof HI556_PORTS[0]; i++) {
-        uint8_t *base = (uint8_t *)(c.base + HI556_PORTS[i].vaddr);
-        unsigned n = 0;
-        for (unsigned o = 0; o + 12 <= PORT_STRUCT_SZ; o += 4) {
-            const uint32_t valid = *(const uint32_t *)(base + o);
-            const uint16_t *f = (const uint16_t *)(base + o + 4);
-            if (valid != 1 || f[0] != 0 || f[1] != 1920 || f[2] != 814 || f[3] != 0) continue;
-            if (poke_mem((uintptr_t)&f[1], &w, sizeof w) < 0 ||
-                poke_mem((uintptr_t)&f[2], &h, sizeof h) < 0) {
-                logf_("camfov: cannot write port %s +%#x: %s", HI556_PORTS[i].name, o, strerror(errno));
-                continue;
-            }
-            n++;
-        }
-        if (n) tables++;
-        done += n;
-    }
-    logf_("camfov: %s: %u descriptor(s) in %u liveview table(s) at %ux%u", CAMINFO_LIB, done,
-          tables, g_geom->w, g_geom->h);
-}
-
 static void after_load(const char *name) {
     if (!g_on || g_fail) return;
     patch_librcam_if_loaded();
@@ -883,7 +905,7 @@ static void after_load(const char *name) {
     }
     if (!g_ports) return;
     size_t want = strlen(CAMINFO_LIB);
-    if (n >= want && !strcmp(name + n - want, CAMINFO_LIB)) patch_port_info();
+    if (n >= want && !strcmp(name + n - want, CAMINFO_LIB)) patch_port_records(CAMINFO_LIB);
 }
 
 __attribute__((visibility("default"))) void *dlopen(const char *name, int flags);

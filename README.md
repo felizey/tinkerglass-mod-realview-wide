@@ -60,14 +60,22 @@ full-width frame, so the visible field grows instead of being the centre 1420 ×
 
 ## Status (fw 10.00.67.17)
 
-The data patches are implemented and their stock values were validated against the firmware. In
-a camera process started from the menu, the log shows the librcam mode structs and the sensor
-output-info/mode table patched. The takeover itself is blocked under SELinux: a menu-launched
-program runs in `dji_services`, which may not ioctl `/dev/media0`; only the stock camera's
-`start_dji_camera` domain can, and only init may transition into it. The camera therefore
-aborts in `medialib_init` before it reaches the sensor. The next step is a delivery through an
-init service in that domain (a `/vendor` install) or platform support. The wider geometry has
-not yet been observed on the goggles.
+Two paths, both memory-only:
+
+- **Liveview at the frame's own aspect (works).** Sensor untouched; the liveview output and its
+  port records go to 1280 × 542, so the ISP keeps the 1920-wide sensor window instead of a
+  1420 × 799 centre crop: about 48° instead of 39° horizontally, letterboxed. A bench camera
+  starts that stream and processes frames without the abort the earlier attempt hit.
+- **Full sensor width (blocked at the VI).** 2592 × 1444 and the 2×2-binned 1296 × 722 are
+  patched into the sensor tables, the receiver and the stream configs, and reach the receiver,
+  but the VI format request is built from the framework's own copy of the port geometry (1920 ×
+  814) before the camera library is called. 2592 × 1444 then fails as `REDUNDANT_LINE_ERR`;
+  binned 1296 × 722 is rejected by the VI with `EINVAL`.
+
+Separately, a camera started from the menu runs in `dji_services`, which may not ioctl
+`/dev/media0`; only the stock camera's `start_dji_camera` domain can, and only init may
+transition into it. Every run so far is therefore a permissive-window bench with no display:
+the geometry is measured in `cam.log`, not seen.
 
 ## What can go wrong
 
@@ -84,5 +92,5 @@ not yet been observed on the goggles.
 
 | file | what |
 |---|---|
-| `camfov.c` | the preloaded library: sensor-library and stream-config patches |
+| `camfov.c` | the preloaded library: sensor-library, port-record and stream-config patches |
 | `supervisor.c` | the program: takes the camera service over, restarts it, hands it back |

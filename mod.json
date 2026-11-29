@@ -2,9 +2,9 @@
   "schema": 2,
   "id": "camfov",
   "name": "Wide front view",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "summary": "Front cameras and Real View at the full sensor width instead of the centre 16:9 crop, or binned in the sensor for the earliest downscale.",
-  "description": "Real View is the centre 1420 x 799 of a 1920 x 814 frame: about 39 degrees horizontally. This mod takes the camera service over and makes the sensor, the MIPI receiver, librcam's readout info and the ISP buffers agree on a wider frame: 2592 x 1444 (about 64 degrees, 30 fps) or 1296 x 722 with 2x2 sensor binning (the same field, a quarter of the pixels, downscaled in the sensor). Start it from More; SIGTERM or leaving the mod puts the stock camera back. Experimental: the geometry is patched in memory, nothing is written to disk.",
+  "description": "Real View is the centre 1420 x 799 of a 1920 x 814 frame: about 39 degrees horizontally. This mod takes the camera service over and patches the tables that carry the camera geometry in memory. Two paths: the liveview output at the sensor frame's own 2.36:1 aspect (1280 x 542, the full 1920-wide window, no sensor change) and the full sensor width (2592 x 1444, about 64 degrees, or 2x2-binned 1296 x 722). Start it from More; SIGTERM or leaving the mod puts the stock camera back.",
   "authors": [
     "Zuim"
   ],
@@ -91,12 +91,12 @@
       "type": "bool",
       "label": "Patch the liveview port descriptors",
       "default": true,
-      "help": "Set the ISP port-info descriptors for the two liveview tables to the wide geometry (all populated descriptors, not just the first). They are metadata for the ISP ports rather than the VI's frame geometry, so this is a consistency patch."
+      "help": "Patch the port records the framework validates the stream against: 42 in librcam and 42 in the cam-info plugin, {valid,pad,width,height,pad} with the 1920 x 814 sensor size and the 1280 x 720 liveview size. The liveview ones are what rejected 1280 x 542 before (the camera aborted); they follow the liveview height setting."
     },
     "liveview_height": {
       "label": "Liveview output height",
       "default": 0,
-      "help": "Diagnostic: rewrite the liveview YUV streams from 1280 x 720 to 1280 x this. What limited the field was the ISP crop of the *input* frame, not this output size; asking for the sensor frame's own aspect aborts the camera. 0 leaves the configs alone.",
+      "help": "Rewrite the liveview YUV output from 1280 x 720 to 1280 x this and the matching liveview port records. 542 is the sensor frame's own aspect: the ISP then keeps the full 1920-wide window instead of a 1420 x 799 centre crop (~48 instead of ~39 degrees horizontally), letterboxed. 0 leaves the liveview alone.",
       "type": "int",
       "min": 0,
       "max": 2160,
