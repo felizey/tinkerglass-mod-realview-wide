@@ -53,6 +53,9 @@ from a wider frame — and, as measured, that crop is exactly what sets the visi
   window has to sit at the top of the array: the readout must end before the driver's 1134-line
   frame); `2592x1444` is the full sensor width, which needs the 30 fps timing; `1920x814` is the
   stock window with `crop_fhd_enable` cleared and `1920x1444` the vertical diagnostic.
+- `fov_ctrl`: serve the camera's default property tree (`dji_default_camera_dual_hi556_us.json`) with
+  this value in every `fov_ctrl` node; `-1` leaves it alone. Proven *not* to be what the service
+  applies (see Status) — it stays as the diagnostic that showed so.
 - `liveview_height`: rewrite the liveview YUV streams from 1280 × 720 to 1280 × this. Only inside
   `reprocess_lv*`/`reprocess_yuv` sections. 542 is the sensor frame's own aspect — it aborts the
   camera (see Status).

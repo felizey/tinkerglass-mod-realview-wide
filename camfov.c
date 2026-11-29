@@ -223,6 +223,61 @@ static int g_res = 1;                  /* serve the stream-group configs at the 
 static int g_timing = 1;               /* override the driver's llp/fll (30 fps) */
 static int g_ports;                    /* patch the cam-info port table (off: see README) */
 static int g_lvh;                      /* liveview output height; 0 = leave the configs alone */
+static int g_fov = -1;                 /* "fov_ctrl" in the camera's default property tree; -1 = leave it */
+
+/* The camera's default property tree carries the still/video user settings, `fov_ctrl`
+ * among them ("00" stock). It is the only place that knob is reachable from a file, and
+ * a wider field would have to come from it: the ISP crops the frame to the aspect of its
+ * output, and the output size itself is validated (see the README). */
+#define CAMERA_CONF "dji_default_camera_dual_hi556_us.json"
+static const char FOV_KEY[] = "\"fov_ctrl\":\"";
+
+static int is_camera_conf(const char *path) {
+    size_t n = strlen(path), want = sizeof CAMERA_CONF - 1;
+    return n >= want && !strcmp(path + n - want, CAMERA_CONF);
+}
+
+static char *fov_text(const char *in, size_t len, size_t *out_len);
+
+static char *fov_text_of(const char *path, size_t *out_len) {
+    int fd = (int)syscall(__NR_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size <= 0 || st.st_size > (1 << 20)) { close(fd); return NULL; }
+    char *in = malloc((size_t)st.st_size + 1);
+    if (!in) { close(fd); return NULL; }
+    size_t got = 0;
+    while (got < (size_t)st.st_size) {
+        ssize_t r = read(fd, in + got, (size_t)st.st_size - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    in[got] = 0;
+    char *out = fov_text(in, got, out_len);
+    free(in);
+    return out;
+}
+
+/* Copies `in` with every fov_ctrl value replaced; NULL when nothing was rewritten. */
+static char *fov_text(const char *in, size_t len, size_t *out_len) {
+    if (g_fov < 0) return NULL;
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, in, len);
+    out[len] = 0;
+    char val[3];
+    snprintf(val, sizeof val, "%02x", g_fov & 0xff);
+    int hits = 0;
+    for (size_t i = 0; i + sizeof FOV_KEY - 1 + 2 <= len; i++)
+        if (!memcmp(out + i, FOV_KEY, sizeof FOV_KEY - 1)) {
+            memcpy(out + i + sizeof FOV_KEY - 1, val, 2);
+            hits++;
+        }
+    if (!hits) { free(out); return NULL; }
+    *out_len = len;
+    return out;
+}
 
 /* The ISP crops the 1920 x 814 sensor frame to the aspect of its YUV output before it
  * scales it down, so the visible field is set by the *output* aspect and not by the
@@ -290,6 +345,8 @@ static void ensure_init(void) {
     if (timing && !strcmp(timing, "0")) g_timing = 0;
     const char *ports = getenv("CAMFOV_PORTS");
     if (ports && !strcmp(ports, "1")) g_ports = 1;
+    const char *fov = getenv("CAMFOV_FOV");
+    if (fov) g_fov = atoi(fov);
     const char *lvh = getenv("CAMFOV_LVH");
     if (lvh) g_lvh = atoi(lvh);
     const char *log = getenv("CAMFOV_LOG");
@@ -543,7 +600,7 @@ static char *wide_text(const char *path, size_t *out_len) {
         while (lead < len && (in[i + lead] == ' ' || in[i + lead] == '\t')) lead++;
         size_t body = len - lead;
         if (body > 2 && in[i + lead] == '[') {
-            lv_section = (strstr(in + i + lead, "reprocess_lv") || strstr(in + i + lead, "reprocess_yuv")) ? 1 : 0;
+            lv_section = strstr(in + i + lead, "reprocess_lv") ? 1 : 0;
         }
         rewrite_line(out, &o, in + i, len, lead, body, lv_section);
         if (end < got) out[o++] = '\n';
@@ -580,13 +637,18 @@ static int memfd_of(const char *data, size_t len) {
 
 /* Shared by the three file hooks: the rewritten config's fd for `path`, or -1. */
 static int serve_config(const char *path) {
-    if (!g_on || !g_res || !path || !is_stream_group(path)) return -1;
+    if (!g_on || !path) return -1;
     size_t len = 0;
-    char *text = wide_text(path, &len);
+    char *text = NULL;
+    if (g_res && is_stream_group(path)) text = wide_text(path, &len);
+    if (!text && is_camera_conf(path)) text = fov_text_of(path, &len);
     if (!text) return -1;
     int fd = memfd_of(text, len);
     free(text);
-    if (fd >= 0) logf_("camfov: served %s at %ux%u", path, g_geom->w, g_geom->h);
+    if (fd >= 0) {
+        if (is_camera_conf(path)) logf_("camfov: served %s with fov_ctrl %02x", path, g_fov);
+        else logf_("camfov: served %s at %ux%u", path, g_geom->w, g_geom->h);
+    }
     return fd;
 }
 

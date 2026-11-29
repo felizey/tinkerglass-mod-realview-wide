@@ -158,6 +158,7 @@ static pid_t start_camera(const char *name, int w, int h) {
     setenv("CAMFOV_TIMING", cfg_str("patch_timing", "1"), 1);
     setenv("CAMFOV_PORTS", cfg_str("patch_port_info", "0"), 1);
     setenv("CAMFOV_LVH", cfg_str("liveview_height", "0"), 1);
+    setenv("CAMFOV_FOV", cfg_str("fov_ctrl", "-1"), 1);
     if (access("/data/enable_malloc_debug.txt", F_OK) == 0) {
         char *argv[] = { CAMERA_BIN, "-d", "cs", "-m", "coroutine", "-g", "-s", "3", NULL };
         execv(CAMERA_BIN, argv);
