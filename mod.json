@@ -1,0 +1,80 @@
+{
+  "schema": 2,
+  "id": "camfov",
+  "name": "Wide front view",
+  "version": "0.1.0",
+  "summary": "Front cameras and Real View at the full sensor width instead of the centre 16:9 crop.",
+  "description": "Real View is the centre 1446 x 814 of a 1920 x 814 frame: about 39 degrees horizontally. This mod takes the camera service over and starts it with the sensor in its full-width window (2592 x 1444, about 64 degrees) and the MIPI receiver and the ISP buffers told about it. Start it from More; SIGTERM or leaving the mod puts the stock camera back. Experimental: the geometry is patched in memory, nothing is written to disk.",
+  "authors": [
+    "Zuim"
+  ],
+  "license": "AGPL-3.0-or-later",
+  "links": {
+    "source": "https://github.com/tinkerglass-org/tinkerglass/tree/main/mods/camfov"
+  },
+  "firmware": [
+    "01.00.1600"
+  ],
+  "requires": [
+    "core.menu"
+  ],
+  "experimental": true,
+  "default": false,
+  "capabilities": [
+    "wider Real View",
+    "takes the camera service over while it runs",
+    "restores the stock camera on exit"
+  ],
+  "build": {
+    "preload": {
+      "src": [
+        "camfov.c"
+      ],
+      "libs": [
+        "dl"
+      ],
+      "cflags": [
+        "-U_FORTIFY_SOURCE"
+      ]
+    },
+    "bins": {
+      "camfov": {
+        "src": [
+          "supervisor.c"
+        ],
+        "libs": [
+          "dl"
+        ],
+        "cflags": [
+          "-U_FORTIFY_SOURCE"
+        ]
+      }
+    }
+  },
+  "menu": [
+    {
+      "label": "Wide front view",
+      "subtitle": "Real View across the whole sensor",
+      "run": "camfov",
+      "priority": 210
+    }
+  ],
+  "config": {
+    "geometry": {
+      "type": "enum",
+      "label": "Geometry",
+      "options": [
+        "2592x1444",
+        "1920x1444"
+      ],
+      "default": "2592x1444",
+      "help": "2592x1444 is the full sensor width at 16:9 (the point of the mod). 1920x1444 keeps the stock width and is only a diagnostic: it shows whether the receiver objects to width or to height."
+    },
+    "serve_configs": {
+      "type": "bool",
+      "label": "Rewrite the ISP stream configs",
+      "default": true,
+      "help": "Serve /system/etc/stream_group/*_hi556.conf with the RAW streams at the wide geometry. Turn off to see what the sensor and the receiver alone do (the ISP then keeps its stock 1920 x 814 buffers)."
+    }
+  }
+}
