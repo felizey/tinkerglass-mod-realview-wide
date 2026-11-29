@@ -48,6 +48,10 @@
 
 struct geometry { const char *name; int w, h; };
 static const struct geometry GEOMETRIES[] = {
+    {"stock", 1920, 814},        /* sensor untouched: only the stream configs change */
+    {"1920x814", 1920, 814},     /* the same window with crop_fhd_enable cleared */     /* stock window, crop_fhd_enable cleared: the one-change A/B */
+    {"1920x1080", 1920, 1080},   /* stock width and stock 59.94 fps timing; the 16:9 crop is the full width */
+    {"1920x1080-nocrop", 1920, 1080}, /* the same frame with crop_fhd_enable cleared */
     {"2592x1444", 2592, 1444},   /* full sensor width, 16:9 at the stock pixel rate (~30 fps) */
     {"1920x1444", 1920, 1444},   /* diagnostic: stock width, taller window */
 };
@@ -137,7 +141,7 @@ static int wait_gone(const char *name, long ms) {
 }
 
 /* The camera, with our library in it. Never returns in the child. */
-static pid_t start_camera(int w, int h) {
+static pid_t start_camera(const char *name, int w, int h) {
     pid_t pid = fork();
     if (pid != 0) return pid;
     char preload[420], log[320], sw[16], sh[16];
@@ -146,12 +150,14 @@ static pid_t start_camera(int w, int h) {
     snprintf(sw, sizeof sw, "%d", w);
     snprintf(sh, sizeof sh, "%d", h);
     setenv("LD_PRELOAD", preload, 1);
+    setenv("CAMFOV_GEOM", name, 1);
     setenv("CAMFOV_W", sw, 1);
     setenv("CAMFOV_H", sh, 1);
     setenv("CAMFOV_LOG", log, 1);
     setenv("CAMFOV_RES", cfg_str("serve_configs", "1"), 1);
     setenv("CAMFOV_TIMING", cfg_str("patch_timing", "1"), 1);
     setenv("CAMFOV_PORTS", cfg_str("patch_port_info", "0"), 1);
+    setenv("CAMFOV_LVH", cfg_str("liveview_height", "0"), 1);
     if (access("/data/enable_malloc_debug.txt", F_OK) == 0) {
         char *argv[] = { CAMERA_BIN, "-d", "cs", "-m", "coroutine", "-g", "-s", "3", NULL };
         execv(CAMERA_BIN, argv);
@@ -240,7 +246,7 @@ static int take_lock(void) {
 static void usage(const char *a0) {
     fprintf(stderr,
             "usage: %s [-g <WxH>] [-n]\n"
-            "  -g WxH   geometry (default: the mod setting, else 2592x1444)\n"
+            "  -g WxH   geometry (default: the mod setting, else 1920x1080)\n"
             "  -n       print what would be done, change nothing\n", a0);
 }
 
@@ -275,7 +281,7 @@ int main(int argc, char **argv) {
     snprintf(g_lib, sizeof g_lib, "%s/camfov.so", exe);
     if (access(g_lib, R_OK) != 0) { logf_("camfov: %s: %s", g_lib, strerror(errno)); return 1; }
 
-    const char *name = geom_arg[0] ? geom_arg : cfg_str("geometry", "2592x1444");
+    const char *name = geom_arg[0] ? geom_arg : cfg_str("geometry", "1920x1080");
     const struct geometry *g = NULL;
     for (unsigned i = 0; i < sizeof GEOMETRIES / sizeof GEOMETRIES[0]; i++)
         if (!strcmp(GEOMETRIES[i].name, name)) { g = &GEOMETRIES[i]; break; }
@@ -313,7 +319,7 @@ int main(int argc, char **argv) {
         if (!g_child) take_over_camera();
         if (g_stop) break;
         long t0 = now_ms();
-        g_child = start_camera(g->w, g->h);
+        g_child = start_camera(g->name, g->w, g->h);
         if (g_child < 0) { logf_("camfov: fork failed: %s", strerror(errno)); break; }
         logf_("camfov: camera pid %d", (int)g_child);
         int suspended = 0, ticks = 0;

@@ -125,7 +125,76 @@ static const struct mode_word MODE_1920X1444[] = {
     {0x0a14, 0x3a988, 0x032e, 0x05a4},
 };
 
+/* The stock mode, unchanged: only the stream configs are touched (see g_lvh). */
+static const struct mode_word MODE_STOCK[] = {
+    {0x004c, 0x3a628, 0x0100, 0x0100},
+    {0x0008, 0x3a688, 0x0a04, 0x0a04},
+    {0x0012, 0x3a6e8, 0x00dc, 0x00dc},
+    {0x0018, 0x3a718, 0x0963, 0x0963},
+    {0x0024, 0x3a7a8, 0x025d, 0x025d},
+    {0x0026, 0x3a808, 0x0264, 0x0264},
+    {0x002a, 0x3a7d8, 0x0262, 0x0262},
+    {0x002c, 0x3a838, 0x0592, 0x0592},
+    {0x0006, 0x3a8f8, 0x0474, 0x0474},
+    {0x0a12, 0x3a958, 0x0780, 0x0780},
+    {0x0a14, 0x3a988, 0x032e, 0x032e},
+};
+
+/* Stock everything except crop_fhd_enable. The stock table runs the sensor in its
+ * FHD crop mode; clearing that bit is the cheapest way to find out whether the
+ * sensor has a wider field to give at all, with the frame, the receiver and the
+ * ISP exactly as they are in the stock pipeline (so the only variable is the bit). */
+static const struct mode_word MODE_1920X814_CROP_OFF[] = {
+    {0x004c, 0x3a628, 0x0100, 0x0000},   /* crop_fhd_enable off */
+    {0x0008, 0x3a688, 0x0a04, 0x0a04},
+    {0x0012, 0x3a6e8, 0x00dc, 0x00dc},
+    {0x0018, 0x3a718, 0x0963, 0x0963},
+    {0x0024, 0x3a7a8, 0x025d, 0x025d},
+    {0x0026, 0x3a808, 0x0264, 0x0264},
+    {0x002a, 0x3a7d8, 0x0262, 0x0262},
+    {0x002c, 0x3a838, 0x0592, 0x0592},
+    {0x0006, 0x3a8f8, 0x0474, 0x0474},
+    {0x0a12, 0x3a958, 0x0780, 0x0780},
+    {0x0a14, 0x3a988, 0x032e, 0x032e},
+};
+
+/* Stock width and 1080 lines: the ISP's 16:9 output window is the full 1920 columns,
+ * so the view widens from ~39 to ~50 degrees without changing the frame rate - 1080
+ * lines fit inside the driver's own 1134-line frame, but only if the window starts
+ * near the top of the array (the readout has to end before the frame does, or the
+ * sensor streams across the frame boundary and the frame is a mix of two). */
+static const struct mode_word MODE_1920X1080[] = {
+    {0x004c, 0x3a628, 0x0100, 0x0100},   /* crop_fhd_enable as stock */
+    {0x0008, 0x3a688, 0x0a04, 0x0a04},   /* line_length_pck unchanged */
+    {0x0012, 0x3a6e8, 0x00dc, 0x00dc},   /* x window unchanged */
+    {0x0018, 0x3a718, 0x0963, 0x0963},
+    {0x0024, 0x3a7a8, 0x025d, 0x002e},   /* y offset above the window (start - 8) */
+    {0x0026, 0x3a808, 0x0264, 0x0036},   /* y_addr_start 54 */
+    {0x002a, 0x3a7d8, 0x0262, 0x0033},   /* y offset above the window (start - 3) */
+    {0x002c, 0x3a838, 0x0592, 0x046d},   /* y_addr_end 1133 */
+    {0x0006, 0x3a8f8, 0x0474, 0x0474},   /* frame_length_lines unchanged */
+    {0x0a12, 0x3a958, 0x0780, 0x0780},   /* x_output_size unchanged */
+    {0x0a14, 0x3a988, 0x032e, 0x0438},   /* y_output_size 1080 */
+};
+
+/* The same frame with crop_fhd_enable cleared, in case that bit is what makes the
+ * sensor hand out a converted (wider) window instead of a crop of the array. */
+static const struct mode_word MODE_1920X1080_NOCROP[] = {
+    {0x004c, 0x3a628, 0x0100, 0x0000},   /* crop_fhd_enable off */
+    {0x0008, 0x3a688, 0x0a04, 0x0a04},
+    {0x0012, 0x3a6e8, 0x00dc, 0x00dc},
+    {0x0018, 0x3a718, 0x0963, 0x0963},
+    {0x0024, 0x3a7a8, 0x025d, 0x002e},
+    {0x0026, 0x3a808, 0x0264, 0x0036},
+    {0x002a, 0x3a7d8, 0x0262, 0x0033},
+    {0x002c, 0x3a838, 0x0592, 0x046d},
+    {0x0006, 0x3a8f8, 0x0474, 0x0474},
+    {0x0a12, 0x3a958, 0x0780, 0x0780},
+    {0x0a14, 0x3a988, 0x032e, 0x0438},
+};
+
 struct geometry {
+    const char *name;
     unsigned w, h;
     const struct mode_word *words;
     unsigned n;
@@ -136,8 +205,12 @@ struct geometry {
 /* llp 2816 (the public register set's value for a 2592-wide readout) and fll 2068 give
  * 174 MHz / (2816 x 2068) = 29.9 fps, and a frame longer than the 1444-line readout. */
 static const struct geometry GEOMETRIES[] = {
-    {2592, 1444, MODE_16X9, sizeof MODE_16X9 / sizeof MODE_16X9[0], 2816, 2068},
-    {1920, 1444, MODE_1920X1444, sizeof MODE_1920X1444 / sizeof MODE_1920X1444[0], 0, 2068},
+    {"stock", 1920, 814, MODE_STOCK, sizeof MODE_STOCK / sizeof MODE_STOCK[0], 0, 0},
+    {"2592x1444", 2592, 1444, MODE_16X9, sizeof MODE_16X9 / sizeof MODE_16X9[0], 2816, 2068},
+    {"1920x814", 1920, 814, MODE_1920X814_CROP_OFF, sizeof MODE_1920X814_CROP_OFF / sizeof MODE_1920X814_CROP_OFF[0], 0, 0},
+    {"1920x1080", 1920, 1080, MODE_1920X1080, sizeof MODE_1920X1080 / sizeof MODE_1920X1080[0], 0, 0},
+    {"1920x1080-nocrop", 1920, 1080, MODE_1920X1080_NOCROP, sizeof MODE_1920X1080_NOCROP / sizeof MODE_1920X1080_NOCROP[0], 0, 0},
+    {"1920x1444", 1920, 1444, MODE_1920X1444, sizeof MODE_1920X1444 / sizeof MODE_1920X1444[0], 0, 2068},
 };
 
 /* ---- state ------------------------------------------------------------- */
@@ -148,7 +221,14 @@ static char g_log_path[256];
 static int g_patched;                  /* the sensor library is already taken care of */
 static int g_res = 1;                  /* serve the stream-group configs at the wide geometry */
 static int g_timing = 1;               /* override the driver's llp/fll (30 fps) */
-static int g_ports;                    /* patch the cam-info port tables (off: see README) */
+static int g_ports;                    /* patch the cam-info port table (off: see README) */
+static int g_lvh;                      /* liveview output height; 0 = leave the configs alone */
+
+/* The ISP crops the 1920 x 814 sensor frame to the aspect of its YUV output before it
+ * scales it down, so the visible field is set by the *output* aspect and not by the
+ * sensor: at 1280 x 720 it keeps a 1420 x 799 centre crop (measured, see the README).
+ * Asking for 1280 x 542 instead - the sensor frame's own 2.36:1 - should make that crop
+ * the full width, which is the whole point of this mod. */
 
 static void logf_(const char *fmt, ...) {
     if (!g_log_path[0]) return;
@@ -197,8 +277,12 @@ static void ensure_init(void) {
     const char *w = getenv("CAMFOV_W"), *h = getenv("CAMFOV_H");
     if (!w || !h || !is_camera_process()) return;
     unsigned gw = (unsigned)strtoul(w, NULL, 10), gh = (unsigned)strtoul(h, NULL, 10);
+    const char *name = getenv("CAMFOV_GEOM");
     for (unsigned i = 0; i < sizeof GEOMETRIES / sizeof GEOMETRIES[0]; i++)
-        if (GEOMETRIES[i].w == gw && GEOMETRIES[i].h == gh) g_geom = &GEOMETRIES[i];
+        if (name && !strcmp(GEOMETRIES[i].name, name)) g_geom = &GEOMETRIES[i];
+    if (!g_geom)
+        for (unsigned i = 0; i < sizeof GEOMETRIES / sizeof GEOMETRIES[0]; i++)
+            if (GEOMETRIES[i].w == gw && GEOMETRIES[i].h == gh) g_geom = &GEOMETRIES[i];
     if (!g_geom) return;
     const char *res = getenv("CAMFOV_RES");
     if (res && !strcmp(res, "0")) g_res = 0;
@@ -206,6 +290,8 @@ static void ensure_init(void) {
     if (timing && !strcmp(timing, "0")) g_timing = 0;
     const char *ports = getenv("CAMFOV_PORTS");
     if (ports && !strcmp(ports, "1")) g_ports = 1;
+    const char *lvh = getenv("CAMFOV_LVH");
+    if (lvh) g_lvh = atoi(lvh);
     const char *log = getenv("CAMFOV_LOG");
     if (log) snprintf(g_log_path, sizeof g_log_path, "%s", log);
     g_on = 1;
@@ -347,7 +433,7 @@ static int patch_sensor_lib(void) {
     struct { uint32_t at, op, want; uint16_t value; } timing[] = {
         {LLP_AT, LLP_OP, movz(8, g_geom->llp), g_geom->llp},
         {FLL_AT, FLL_OP, movz(8, g_geom->fll), g_geom->fll},
-        {RX_FPS_AT, RX_FPS_OP, 0x52800008u | (RX_FPS_MILLI << 5), RX_FPS_MILLI},
+        {RX_FPS_AT, RX_FPS_OP, 0x52800008u | (RX_FPS_MILLI << 5), g_geom->llp ? RX_FPS_MILLI : 0},
     };
     for (unsigned i = 0; g_timing && i < sizeof timing / sizeof timing[0]; i++) {
         if (!timing[i].value) continue;
@@ -369,8 +455,8 @@ static int patch_sensor_lib(void) {
             return -1;
         }
     }
-    logf_("camfov: %s patched: receiver and mode table %ux%u, llp %u, fll %u", SENSOR_LIB,
-          g_geom->w, g_geom->h, g_geom->llp, g_geom->fll);
+    logf_("camfov: %s patched: receiver and mode table %s (%ux%u), llp %u, fll %u", SENSOR_LIB,
+          g_geom->name, g_geom->w, g_geom->h, g_geom->llp, g_geom->fll);
     return 0;
 }
 
@@ -395,6 +481,27 @@ static void patch_if_loaded(void) {
  * REDUNDANT_LINE_ERR ("the height of image is larger than expected"). 29.97 gives a
  * VTS of ~2270, and the whole pipeline then paces itself at the sensor's frame rate. */
 static const char RES_STOCK[] = "res = 1920, 814";
+static const char RES_LV[]     = "res = 1280, 720";
+
+static void rewrite_line(char *out, size_t *o, const char *line, size_t len, size_t lead, size_t body, int lv) {
+    const char *p = line + lead;
+    char buf[48];
+    int n = -1;
+    if (body == sizeof RES_STOCK - 1 && !memcmp(p, RES_STOCK, sizeof RES_STOCK - 1))
+        n = snprintf(buf, sizeof buf, "res = %u, %u", g_geom->w, g_geom->h);
+    else if (lv && g_lvh && body == sizeof RES_LV - 1 && !memcmp(p, RES_LV, sizeof RES_LV - 1))
+        n = snprintf(buf, sizeof buf, "res = 1280, %d", g_lvh);
+    memcpy(out + *o, line, lead);
+    *o += lead;
+    if (n > 0) {
+        memcpy(out + *o, buf, (size_t)n);
+        *o += (size_t)n;
+    } else {
+        memcpy(out + *o, p, body);
+        *o += body;
+    }
+    if (body + lead < len) out[(*o)++] = line[len - 1];   /* the \r, if any */
+}
 static const char FPS_STOCK[] = "DCAM_FPS_5994";
 static const char FPS_WIDE[]  = "DCAM_FPS_2997";
 
@@ -424,37 +531,32 @@ static char *wide_text(const char *path, size_t *out_len) {
     close(fd);
     in[got] = 0;
 
-    char res[32];
-    int rl = snprintf(res, sizeof res, "res = %u, %u", g_geom->w, g_geom->h);
     /* A rewritten line grows by a few bytes at most; a quarter of the file is plenty. */
     char *out = malloc(got + got / 4 + 64);
     if (!out) { free(in); return NULL; }
     size_t o = 0;
+    int lv_section = 0;                    /* inside a liveview/reprocess YUV section */
     for (size_t i = 0; i < got;) {
         size_t end = i;
         while (end < got && in[end] != '\n') end++;
         size_t len = end - i, lead = 0;
         while (lead < len && (in[i + lead] == ' ' || in[i + lead] == '\t')) lead++;
         size_t body = len - lead;
-        if (body >= sizeof RES_STOCK - 1 && !memcmp(in + i + lead, RES_STOCK, sizeof RES_STOCK - 1) &&
-            (body == sizeof RES_STOCK - 1 || in[i + lead + sizeof RES_STOCK - 1] == '\r')) {
-            memcpy(out + o, in + i, lead);
-            o += lead;
-            memcpy(out + o, res, (size_t)rl);
-            o += (size_t)rl;
-            if (body > sizeof RES_STOCK - 1) out[o++] = '\r';
-        } else {
-            memcpy(out + o, in + i, len);
-            o += len;
+        if (body > 2 && in[i + lead] == '[') {
+            lv_section = (strstr(in + i + lead, "reprocess_lv") || strstr(in + i + lead, "reprocess_yuv")) ? 1 : 0;
         }
+        rewrite_line(out, &o, in + i, len, lead, body, lv_section);
         if (end < got) out[o++] = '\n';
         i = end + 1;
     }
     free(in);
     out[o] = 0;
-    /* Same length, so this can be done in the finished buffer. */
-    for (char *p = out; (size_t)(p - out) + sizeof FPS_STOCK - 1 <= o; p++) {
-        if (!memcmp(p, FPS_STOCK, sizeof FPS_STOCK - 1)) memcpy(p, FPS_WIDE, sizeof FPS_WIDE - 1);
+    /* Same length, so this can be done in the finished buffer. Only when the sensor really
+     * runs at half rate, otherwise the pipeline would pace a 59.94 fps stream at 29.97. */
+    if (g_geom->llp) {
+        for (char *p = out; (size_t)(p - out) + sizeof FPS_STOCK - 1 <= o; p++) {
+            if (!memcmp(p, FPS_STOCK, sizeof FPS_STOCK - 1)) memcpy(p, FPS_WIDE, sizeof FPS_WIDE - 1);
+        }
     }
     *out_len = o;
     return out;
