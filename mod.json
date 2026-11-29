@@ -75,6 +75,18 @@
       "label": "Rewrite the ISP stream configs",
       "default": true,
       "help": "Serve /system/etc/stream_group/*_hi556.conf with the RAW streams at the wide geometry. Turn off to see what the sensor and the receiver alone do (the ISP then keeps its stock 1920 x 814 buffers)."
+    },
+    "patch_timing": {
+      "type": "bool",
+      "label": "Override the sensor frame timing",
+      "default": true,
+      "help": "Write llp/fll for ~30 fps and tell the receiver the same rate. Off keeps the driver's 59.94 fps timing (a frame shorter than the 1444-line readout) - the diagnostic where data did cross the MIPI link before."
+    },
+    "patch_port_info": {
+      "type": "bool",
+      "label": "Patch the camera-info port tables",
+      "default": false,
+      "help": "Set the VI's per-stream tables to the wide geometry too. Off by default: with them at 2592 x 1444 the pipeline does not start a stream at all, so they are cross-checked against the other tables in that library (the 4596 values) and need the whole set moved together."
     }
   }
 }

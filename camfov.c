@@ -147,6 +147,8 @@ static const struct geometry *g_geom;
 static char g_log_path[256];
 static int g_patched;                  /* the sensor library is already taken care of */
 static int g_res = 1;                  /* serve the stream-group configs at the wide geometry */
+static int g_timing = 1;               /* override the driver's llp/fll (30 fps) */
+static int g_ports;                    /* patch the cam-info port tables (off: see README) */
 
 static void logf_(const char *fmt, ...) {
     if (!g_log_path[0]) return;
@@ -175,7 +177,18 @@ static int is_camera_process(void) {
     return b && !strcmp(b + 1, "dji_camera3");
 }
 
-__attribute__((constructor)) static void camfov_start(void) {
+/* Setup cannot live in the constructor alone: bionic runs the constructors of the
+ * dependencies first, so a library that dlopen()s the sensor driver from its own
+ * constructor does it before ours runs, and an armed flag set here would be too late
+ * for that very load. Every hook therefore starts with ensure_init(), and if the
+ * sensor library is already mapped it is patched right there. */
+static int g_ready;
+static int patch_sensor_lib(void);
+static void patch_if_loaded(void);
+
+static void ensure_init(void) {
+    if (g_ready) return;
+    g_ready = 1;
     /* The supervisor passes the geometry; without that env we were preloaded into
      * dji_glasses by the loader, where this library has no business at all. */
     const char *w = getenv("CAMFOV_W"), *h = getenv("CAMFOV_H");
@@ -186,10 +199,20 @@ __attribute__((constructor)) static void camfov_start(void) {
     if (!g_geom) return;
     const char *res = getenv("CAMFOV_RES");
     if (res && !strcmp(res, "0")) g_res = 0;
+    const char *timing = getenv("CAMFOV_TIMING");
+    if (timing && !strcmp(timing, "0")) g_timing = 0;
+    const char *ports = getenv("CAMFOV_PORTS");
+    if (ports && !strcmp(ports, "1")) g_ports = 1;
     const char *log = getenv("CAMFOV_LOG");
     if (log) snprintf(g_log_path, sizeof g_log_path, "%s", log);
     g_on = 1;
-    logf_("camfov: %ux%u armed (pid %d)", g_geom->w, g_geom->h, (int)getpid());
+    logf_("camfov: %ux%u armed (pid %d, %s%s)", g_geom->w, g_geom->h, (int)getpid(),
+          g_res ? "" : "no configs, ", g_timing ? "30 fps" : "driver timing");
+    patch_if_loaded();
+}
+
+__attribute__((constructor)) static void camfov_start(void) {
+    ensure_init();
 }
 
 /* ---- memory patches ---------------------------------------------------- */
@@ -323,7 +346,7 @@ static int patch_sensor_lib(void) {
         {FLL_AT, FLL_OP, movz(8, g_geom->fll), g_geom->fll},
         {RX_FPS_AT, RX_FPS_OP, 0x52800008u | (RX_FPS_MILLI << 5), RX_FPS_MILLI},
     };
-    for (unsigned i = 0; i < sizeof timing / sizeof timing[0]; i++) {
+    for (unsigned i = 0; g_timing && i < sizeof timing / sizeof timing[0]; i++) {
         if (!timing[i].value) continue;
         const uint32_t *at = (const uint32_t *)(c.base + timing[i].at);
         if (*at != timing[i].op) {
@@ -346,6 +369,17 @@ static int patch_sensor_lib(void) {
     logf_("camfov: %s patched: receiver and mode table %ux%u, llp %u, fll %u", SENSOR_LIB,
           g_geom->w, g_geom->h, g_geom->llp, g_geom->fll);
     return 0;
+}
+
+/* The sensor library may already be mapped when ensure_init() first runs (a
+ * dependency's constructor can dlopen it before ours runs); patch it then. */
+static void patch_if_loaded(void) {
+    if (!g_on || g_patched) return;
+    struct find_ctx c = {0};
+    dl_iterate_phdr(find_lib, &c);
+    if (!c.base) return;
+    g_patched = 1;
+    if (patch_sensor_lib() < 0) g_patched = 0;
 }
 
 /* ---- the stream-group configs ------------------------------------------ */
@@ -455,6 +489,7 @@ static int serve_config(const char *path) {
 
 __attribute__((visibility("default"))) FILE *fopen(const char *path, const char *mode);
 __attribute__((visibility("default"))) FILE *fopen(const char *path, const char *mode) {
+    ensure_init();
     static FILE *(*real)(const char *, const char *);
     int fd = serve_config(path);
     if (fd >= 0) {
@@ -468,6 +503,7 @@ __attribute__((visibility("default"))) FILE *fopen(const char *path, const char 
 
 __attribute__((visibility("default"))) int openat(int dirfd, const char *path, int flags, ...);
 __attribute__((visibility("default"))) int openat(int dirfd, const char *path, int flags, ...) {
+    ensure_init();
     static int (*real)(int, const char *, int, ...);
     mode_t mode = 0;
     if (flags & O_CREAT) {
@@ -499,6 +535,7 @@ __attribute__((visibility("default"))) int open(const char *path, int flags, ...
 /* bionic's fortify entry point: the camera libraries import this one. */
 __attribute__((visibility("default"))) int __open_2(const char *path, int flags);
 __attribute__((visibility("default"))) int __open_2(const char *path, int flags) {
+    ensure_init();
     static int (*real)(const char *, int);
     int fd = serve_config(path);
     if (fd >= 0) return fd;
@@ -506,16 +543,79 @@ __attribute__((visibility("default"))) int __open_2(const char *path, int flags)
     return real ? real(path, flags) : -1;
 }
 
+/* ---- the camera-info plugin's port tables ------------------------------ */
+
+/* The VI's per-stream format comes from these tables, not (only) from the stream
+ * group's `res`: with the sensor and the receiver on 2592 x 1444 the VI still takes
+ * one frame and then nothing (vdev<bout0> poll timeouts), which is what a 1920-wide
+ * port table against a 2592-wide frame looks like. Offsets are for this build; the
+ * pre-patch value is checked, so another build is left alone. */
+#define CAMINFO_LIB "libdcam_cam_info_e3t_zv902.so"
+#define PORT_W 0xe2u
+#define PORT_H 0xe4u
+static const struct { const char *name; uint32_t vaddr; } HI556_PORTS[] = {
+    {"left_still_16x9_liveview", 0x20e98u},
+    {"left_single_still_16x9_liveview", 0x21528u},
+    {"right_still_16x9_liveview", 0x21bb8u},
+    {"left_still_1920x1080", 0x20178u},
+    {"right_still_1920x1080", 0x20808u},
+    {"left_recording_1080p_p60", 0x22248u},
+    {"right_recording_1080p_p60", 0x228d8u},
+};
+
+struct base_ctx { const char *suffix; uintptr_t base; };
+
+static int find_suffix(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct base_ctx *c = data;
+    const char *name = info->dlpi_name;
+    if (!name || !*name) return 0;
+    size_t n = strlen(name), want = strlen(c->suffix);
+    if (n < want || strcmp(name + n - want, c->suffix)) return 0;
+    c->base = (uintptr_t)info->dlpi_addr;
+    return 1;
+}
+
+static void patch_port_info(void) {
+    struct base_ctx c = {CAMINFO_LIB, 0};
+    dl_iterate_phdr(find_suffix, &c);
+    if (!c.base) return;                                   /* not loaded (yet) */
+    unsigned done = 0, skipped = 0;
+    for (unsigned i = 0; i < sizeof HI556_PORTS / sizeof HI556_PORTS[0]; i++) {
+        uint16_t *at = (uint16_t *)(c.base + HI556_PORTS[i].vaddr);
+        if (at[PORT_W / 2] != 1920 || at[PORT_H / 2] != 814) { skipped++; continue; }
+        uint16_t w = (uint16_t)g_geom->w, h = (uint16_t)g_geom->h;
+        if (poke_mem((uintptr_t)&at[PORT_W / 2], &w, sizeof w) < 0 ||
+            poke_mem((uintptr_t)&at[PORT_H / 2], &h, sizeof h) < 0) {
+            logf_("camfov: cannot write port table %s: %s", HI556_PORTS[i].name, strerror(errno));
+            skipped++;
+            continue;
+        }
+        done++;
+    }
+    logf_("camfov: %s: %u port table(s) at %ux%u, %u left as they were", CAMINFO_LIB, done,
+          g_geom->w, g_geom->h, skipped);
+}
+
 static void after_load(const char *name) {
-    if (!g_on || g_patched || !name) return;
-    size_t n = strlen(name), want = strlen(SENSOR_LIB);
-    if (n < want || strcmp(name + n - want, SENSOR_LIB)) return;
-    g_patched = 1;
-    if (patch_sensor_lib() < 0) g_patched = 0;   /* let a later dlopen try again */
+    if (!g_on || !name) return;
+    size_t n = strlen(name);
+    if (!g_ports) return;
+    if (!g_patched) {
+        size_t want = strlen(SENSOR_LIB);
+        if (n >= want && !strcmp(name + n - want, SENSOR_LIB)) {
+            g_patched = 1;
+            if (patch_sensor_lib() < 0) g_patched = 0;   /* let a later dlopen try again */
+            return;
+        }
+    }
+    size_t want = strlen(CAMINFO_LIB);
+    if (n >= want && !strcmp(name + n - want, CAMINFO_LIB)) patch_port_info();
 }
 
 __attribute__((visibility("default"))) void *dlopen(const char *name, int flags);
 __attribute__((visibility("default"))) void *dlopen(const char *name, int flags) {
+    ensure_init();
     static void *(*real)(const char *, int);
     if (!real) real = dlsym(RTLD_NEXT, "dlopen");
     void *h = real ? real(name, flags) : NULL;
@@ -526,6 +626,7 @@ __attribute__((visibility("default"))) void *dlopen(const char *name, int flags)
 /* Same for the bionic-specific entry point (the caller may use either). */
 __attribute__((visibility("default"))) void *android_dlopen_ext(const char *name, int flags, const void *info);
 __attribute__((visibility("default"))) void *android_dlopen_ext(const char *name, int flags, const void *info) {
+    ensure_init();
     static void *(*real)(const char *, int, const void *);
     if (!real) real = dlsym(RTLD_NEXT, "android_dlopen_ext");
     void *h = real ? real(name, flags, info) : NULL;

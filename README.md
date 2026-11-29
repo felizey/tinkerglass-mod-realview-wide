@@ -53,22 +53,25 @@ from a wider frame.
 - Log: `$TG_RUN_DIR/camfov.log` (supervisor) and `$TG_RUN_DIR/patched.log` (inside the camera
   process: which patches applied, which stream configs were served).
 
-## Status (0.1.0, first on-device run)
+## Status (0.1.0, on-device)
 
-The two sensor-side layers are in place and verified with an I²C read-back: the sensor really is
-in the 2592 × 1444 window, and the MIPI receiver is programmed for it (no `REDUNDANT_PIXEL_ERR`,
-no `REDUNDANT_LINE_ERR` — the errors the earlier experiments died on). **No frame reaches the
-VI/ISP yet**: `FrameMonitor: sensor[0] frame count does not increase` and
-`vdev<bout0>: poll timeout`, with the stream-config rewrite on or off. So: the takeover, the
-patches and the receiver agreement work; the live view does not.
+Everything up to and including the receiver works: the library is loaded into the right process
+before the probe, the patches apply (the service's own log shows the receiver type as
+2592 × 1444 and raises no `REDUNDANT_*` errors), and the stream configs are served rewritten.
 
-Known leads, in order: the readout registers the public HI556 register set changes and DJI's mode
-table does not (`0x0024`/`0x002a` move with `y_addr_start`, `0x0070`/`0x0074`/`0x0804` differ too),
-then the port-info tables (`libdcam_cam_info_e3t_zv902.so`, still 1920 × 814), then reading the
-receiver's own counters over UIO to see whether it counts any input.
+The mode does not stay wide, though: with the patch applied for certain, the pipeline streams and
+the sensor registers read back the **stock 1920 × 814** window — the driver re-derives the mode
+from its own 0x50-byte struct at stream time and only the timing (patched in code) and the table
+entries (written once) come from the patched paths. Measured consequence: the displayed frame is
+pixel-identical in framing to the stock one (correlation 0.962 between the two, worse at any scale).
 
-`serve_configs=false` turns the ISP-config rewrite off, so the sensor and receiver can be tested
-on their own (the ISP then keeps its stock 1920 × 814 buffers).
+So the next layer is the caller's mode struct in `librcam` — patch where it is filled, or the fill
+itself — not the sensor library. Two traps this cost: a preload's constructor runs *after* the
+constructors of the libraries it interposes on (arm lazily, in the hooks), and the IQ dump writes
+0-byte files when the 140 MB media partition is full, which looks exactly like "no frames".
+
+`serve_configs=false` and `patch_timing=false` turn the ISP-config and timing parts off so the
+sensor and receiver can be tested on their own.
 
 ## What can go wrong
 
