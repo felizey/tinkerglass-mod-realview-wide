@@ -45,7 +45,9 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <pthread.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tg.h"
@@ -276,6 +278,8 @@ static int g_timing = 1;               /* write llp/fll into librcam's mode stru
 static int g_ports = 1;                /* patch the liveview port descriptors */
 static int g_lvh;                      /* liveview output height; 0 = leave the configs alone */
 static int g_fov = -1;                 /* "fov_ctrl" in the camera's default property tree; -1 = leave it */
+static int g_wait_ms;                  /* how long an injected arm keeps looking for the libraries */
+static int g_cinfo;                    /* the cam-info plugin's port records are patched */
 
 /* The camera's default property tree carries the still/video user settings, `fov_ctrl`
  * among them ("00" stock). It is the only place that knob is reachable from a file, and
@@ -467,6 +471,38 @@ static int poke_mem(uintptr_t addr, const void *src, size_t n) {
     return 0;
 }
 
+/* The protection a mapping really has, so a temporary writable window can be closed
+ * with it: the GOT of a RELRO module is r--, but a module linked without RELRO has a
+ * writable one, and making that read-only for the rest of the run is a crash. */
+static int prot_of(uintptr_t addr) {
+    int fd = (int)syscall(__NR_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return PROT_READ;
+    char buf[8192];
+    size_t got = 0;
+    while (got < sizeof buf - 1) {
+        ssize_t r = read(fd, buf + got, sizeof buf - 1 - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    buf[got] = 0;
+    for (char *line = buf; line && *line;) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        unsigned long lo = 0, hi = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3 && addr >= lo && addr < hi) {
+            int prot = 0;
+            if (perms[0] == 'r') prot |= PROT_READ;
+            if (perms[1] == 'w') prot |= PROT_WRITE;
+            if (perms[2] == 'x') prot |= PROT_EXEC;
+            return prot;
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    return PROT_READ;
+}
+
 /* Replace `n` bytes at `addr`, which lives in a mapping protected `prot`. Every
  * library mapping is private, so a temporary writable window needs no exec
  * permission and no relabel: FILE__READ on the library is enough. */
@@ -489,6 +525,46 @@ static int poke(uintptr_t addr, const void *src, size_t n, int prot) {
               (size_t)(end - start), strerror(errno));
         return -1;
     }
+    return 0;
+}
+
+/*
+ * The receiver's geometry instruction patch.
+ *
+ * sensor_hi556_probe() hands hi556_plat_config_mipi_rx a mode struct that the
+ * pipeline builds in heap memory at init, so patching output_info's width/height
+ * is not enough: the copy has been taken by then (verified on the goggles - the
+ * sensor streams the wide readout, the receiver keeps expecting 814 lines and
+ * reports REDUNDANT_LINE_ERR). The two loads that read the geometry are in the
+ * library's own .text and are reached exactly once per camera process, so
+ * replacing them makes the receiver take the requested size whatever its struct
+ * says. Both words are checked before anything is written.
+ */
+#define RX_INS_WIDTH   0x15c08u      /* ldrh w8,[x19,#0x6c] */
+#define RX_INS_HEIGHT  0x15c0cu      /* ldrh w9,[x19,#0x6e] */
+#define RX_INS_STOCK_W 0x7940da68u
+#define RX_INS_STOCK_H 0x7940de69u
+
+static uint32_t movz_w(unsigned rd, unsigned imm) {
+    return 0x52800000u | ((imm & 0xffffu) << 5) | (rd & 31u);
+}
+
+static int patch_rx_code(uintptr_t base) {
+    uint32_t *pw = (uint32_t *)(base + RX_INS_WIDTH), *ph = (uint32_t *)(base + RX_INS_HEIGHT);
+    uint32_t nw = movz_w(8, g_geom->w), nh = movz_w(9, g_geom->h);
+    if (*pw == nw && *ph == nh) return 0;                       /* already patched */
+    if (*pw != RX_INS_STOCK_W || *ph != RX_INS_STOCK_H) {
+        logf_("camfov: rx geometry code reads %#x/%#x, expected %#x/%#x: not patching",
+              *pw, *ph, RX_INS_STOCK_W, RX_INS_STOCK_H);
+        return -1;
+    }
+    if (poke(base + RX_INS_WIDTH, &nw, sizeof nw, prot_of(base + RX_INS_WIDTH)) < 0 ||
+        poke(base + RX_INS_HEIGHT, &nh, sizeof nh, prot_of(base + RX_INS_HEIGHT)) < 0) {
+        logf_("camfov: cannot write rx geometry code: %s", strerror(errno));
+        return -1;
+    }
+    logf_("camfov: rx geometry code %#x/%#x -> %#x/%#x (w %u, h %u)", RX_INS_STOCK_W,
+          RX_INS_STOCK_H, nw, nh, g_geom->w, g_geom->h);
     return 0;
 }
 
@@ -559,6 +635,7 @@ static int patch_sensor_lib(void) {
     }
     logf_("camfov: %s patched: output_info %ux%u / %ux%u, link %u, %u mode word(s), %s",
           SENSOR_LIB, ow[0], oh[0], ow2[0], oh2[0], link, g_geom->n, g_geom->name);
+    if (g_geom->w != 1920 || g_geom->h != 814) patch_rx_code(c.base);
     return 0;
 }
 
@@ -695,6 +772,156 @@ static void patch_if_loaded(void) {
     if (!c.base) return;
     g_patched = 1;
     if (patch_sensor_lib() < 0) { g_patched = 0; g_fail = 1; }
+}
+
+/* The cam-info plugin carries the second set of port records (the framework reads the
+ * port geometry from there), and it is loaded after librcam. */
+static void patch_caminfo_if_loaded(void) {
+    if (!g_on || g_cinfo || g_fail || !g_ports) return;
+    struct base_ctx c = {CAMINFO_LIB, 0};
+    dl_iterate_phdr(find_suffix, &c);
+    if (!c.base) return;
+    g_cinfo = 1;
+    patch_port_records(CAMINFO_LIB);
+}
+
+/*
+ * GOT hooks: interposition for libraries that were already loaded.
+ *
+ * LD_PRELOAD puts this library in front of libc for every later lookup, which is how
+ * the preload half of camfov reaches the camera's file opens. Injected into a running
+ * process that is impossible - bionic resolves a library's imports from the global
+ * scope, and a dlopen'ed library (even with RTLD_GLOBAL) is appended behind libc. The
+ * imports can still be redirected: each slot in the module's .got.plt holds the address
+ * the linker wrote, so writing our function's address there has the same effect for a
+ * module that is already relocated.
+ */
+#define LIBFRWK_LIB "libdcam_frwk.so"
+
+struct hook_want { const char *suffix, *sym; void *hook; int done; const char *mod; };
+
+static int hook_import_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct hook_want *w = data;
+    const char *name = info->dlpi_name;
+    if (!name || !*name) return 0;
+    size_t n = strlen(name), want = strlen(w->suffix);
+    if (n < want || strcmp(name + n - want, w->suffix)) return 0;
+
+    const ElfW(Dyn) *dyn = NULL;
+    for (unsigned i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        if (p->p_type == PT_DYNAMIC) { dyn = (const ElfW(Dyn) *)(info->dlpi_addr + p->p_vaddr); break; }
+    }
+    if (!dyn) return 0;
+    const ElfW(Sym) *symtab = NULL;
+    const char *strtab = NULL;
+    const ElfW(Rela) *jmprel = NULL;
+    size_t pltrelsz = 0;
+    /* bionic's linker leaves the DT_* pointer tags absolute; on a plain interpreter they
+     * are relative to the load bias. Take whichever reading points into the mapping. */
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+        uintptr_t v = (uintptr_t)d->d_un.d_ptr;
+        if (v && v < info->dlpi_addr) v += (uintptr_t)info->dlpi_addr;
+        switch (d->d_tag) {
+        case DT_SYMTAB: symtab = (const ElfW(Sym) *)v; break;
+        case DT_STRTAB: strtab = (const char *)v; break;
+        case DT_JMPREL: jmprel = (const ElfW(Rela) *)v; break;
+        case DT_PLTRELSZ: pltrelsz = d->d_un.d_val; break;
+        }
+    }
+    if (!symtab || !strtab || !jmprel || !pltrelsz) {
+        logf_("camfov: %s: no PLT relocations found (symtab %p strtab %p jmprel %p size %zu)",
+              name, (const void *)symtab, (const void *)strtab, (const void *)jmprel, pltrelsz);
+        return 1;
+    }
+    w->mod = name;
+    for (size_t o = 0; o + sizeof *jmprel <= pltrelsz; o += sizeof *jmprel) {
+        const ElfW(Rela) *r = &jmprel[o / sizeof *jmprel];
+        unsigned type = (unsigned)ELF64_R_TYPE(r->r_info), idx = (unsigned)ELF64_R_SYM(r->r_info);
+        if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT) continue;
+        if (strcmp(strtab + symtab[idx].st_name, w->sym)) continue;
+        uintptr_t slot = (uintptr_t)info->dlpi_addr + (uintptr_t)r->r_offset;
+        void *old = *(void **)slot;
+        if (old == w->hook) { w->done = 1; return 1; }
+        if (poke(slot, &w->hook, sizeof w->hook, prot_of(slot)) < 0) {
+            logf_("camfov: cannot hook %s in %s: %s", w->sym, name, strerror(errno));
+            return 1;
+        }
+        logf_("camfov: %s: %s hook installed at %#lx (was %p)", name, w->sym,
+              (unsigned long)slot, old);
+        w->done = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* Returns 1 when the module is mapped and the slot is ours, 0 when it is not mapped
+ * yet (a later attempt), -1 when the module has no such import. */
+static int hook_import(const char *suffix, const char *sym, void *hook) {
+    struct hook_want w = {suffix, sym, hook, 0, NULL};
+    dl_iterate_phdr(hook_import_cb, &w);
+    if (w.done) return 1;
+    if (!w.mod) return 0;
+    logf_("camfov: %s does not import %s", suffix, sym);
+    return -1;
+}
+
+/* The stream-group configs are read by the framework's config parser, not by librcam,
+ * and it sits in libraries that are DT_NEEDED (mapped before any injection). Point
+ * every module that reads files at our pair of wrappers. */
+static int camfov_open2(const char *path, int flags);
+static FILE *camfov_fopen(const char *path, const char *mode);
+
+static const char *const CONF_READERS[] = {
+    "libdcam_base.so", "libdcam_frwk.so", "libdcam_camdev.so",
+};
+static int g_conf_hooks;                 /* modules hooked so far */
+
+static void hook_stream_configs(void) {
+    if (!g_on || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0]) return;
+    for (unsigned i = 0; i < sizeof CONF_READERS / sizeof CONF_READERS[0]; i++) {
+        int r = hook_import(CONF_READERS[i], "__open_2", (void *)&camfov_open2);
+        int f = hook_import(CONF_READERS[i], "fopen", (void *)&camfov_fopen);
+        if (r < 0 && f < 0) continue;              /* not mapped yet, or nothing to hook */
+        if (r == 1 || f == 1) g_conf_hooks++;
+        if (r < 0 || f < 0) g_conf_hooks++;        /* counts as done either way */
+    }
+}
+
+/*
+ * Arming into a running process.
+ *
+ * The libraries the patch has to touch are loaded in two stages: librcam at exec,
+ * libsensor_hi556.so about 700 ms later (measured on the goggles), and the probe
+ * that fixes the receiver geometry a moment after that. Injected into a process
+ * that is already running, the patches therefore cannot all be applied in the
+ * arm call itself: a thread keeps looking for the rest, at 200 us, until the
+ * window closes.
+ */
+static void *arm_watch(void *arg) {
+    (void)arg;
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        patch_librcam_if_loaded();
+        patch_if_loaded();
+        patch_caminfo_if_loaded();
+        hook_stream_configs();
+        if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) &&
+                       (!g_res || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0])))
+            break;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long ms = (now.tv_sec - t0.tv_sec) * 1000L + (now.tv_nsec - t0.tv_nsec) / 1000000L;
+        if (ms >= g_wait_ms) break;
+        struct timespec sl = {0, 200000L};
+        nanosleep(&sl, NULL);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long ms = (now.tv_sec - t0.tv_sec) * 1000L + (now.tv_nsec - t0.tv_nsec) / 1000000L;
+    logf_("camfov: arming window closed after %ld ms: librcam %d, sensor %d, port info %d, failed %d",
+          ms, g_lumap, g_patched, g_cinfo, g_fail);
+    return NULL;
 }
 
 /* ---- the stream-group configs ------------------------------------------ */
@@ -877,15 +1104,45 @@ __attribute__((visibility("default"))) int open(const char *path, int flags, ...
     return openat(AT_FDCWD, path, flags, (int)mode);
 }
 
-/* bionic's fortify entry point: the camera libraries import this one. */
-__attribute__((visibility("default"))) int __open_2(const char *path, int flags);
-__attribute__((visibility("default"))) int __open_2(const char *path, int flags) {
+/* The real implementation, taken from libc's own handle: RTLD_NEXT is useless for a
+ * library that was dlopen'ed into the process (it is not in the global scope), and
+ * RTLD_DEFAULT can return our own hook when we were loaded with RTLD_GLOBAL. */
+static void *libc_sym(const char *name) {
+    static void *h;
+    if (!h) h = dlopen("/system/lib64/libc.so", RTLD_NOW | RTLD_NOLOAD);
+    return h ? dlsym(h, name) : NULL;
+}
+
+/* The hook body. It is file-static on purpose: &__open_2 inside a shared object is
+ * its PLT slot, which resolves to libc's definition in an injected (non-preloaded)
+ * process - installing that address would be a no-op. A static function's address is
+ * the code itself. */
+static int camfov_open2(const char *path, int flags) {
     ensure_init();
     static int (*real)(const char *, int);
     int fd = serve_config(path);
     if (fd >= 0) return fd;
-    if (!real) real = dlsym(RTLD_NEXT, "__open_2");
+    if (!real) real = (int (*)(const char *, int))libc_sym("__open_2");
     return real ? real(path, flags) : -1;
+}
+
+/* Same for the stdio path: the framework reads the stream-group configs with fopen. */
+static FILE *camfov_fopen(const char *path, const char *mode) {
+    ensure_init();
+    static FILE *(*real)(const char *, const char *);
+    int fd = serve_config(path);
+    if (fd >= 0) {
+        FILE *f = fdopen(fd, mode);
+        if (f) return f;
+        close(fd);
+    }
+    if (!real) real = (FILE *(*)(const char *, const char *))libc_sym("fopen");
+    return real ? real(path, mode) : NULL;
+}
+
+/* bionic's fortify entry point: the camera libraries import this one. */
+__attribute__((visibility("default"))) int __open_2(const char *path, int flags) {
+    return camfov_open2(path, flags);
 }
 
 static void after_load(const char *name) {
@@ -905,7 +1162,10 @@ static void after_load(const char *name) {
     }
     if (!g_ports) return;
     size_t want = strlen(CAMINFO_LIB);
-    if (n >= want && !strcmp(name + n - want, CAMINFO_LIB)) patch_port_records(CAMINFO_LIB);
+    if (n >= want && !strcmp(name + n - want, CAMINFO_LIB)) {
+        g_cinfo = 1;
+        patch_port_records(CAMINFO_LIB);
+    }
 }
 
 __attribute__((visibility("default"))) void *dlopen(const char *name, int flags);
@@ -927,4 +1187,80 @@ __attribute__((visibility("default"))) void *android_dlopen_ext(const char *name
     void *h = real ? real(name, flags, info) : NULL;
     if (h) after_load(name);
     return h;
+}
+
+/* ---- arming without LD_PRELOAD ---------------------------------------- */
+
+/* A process that is already running cannot be given CAMFOV_* through the environment.
+ * The injector (tools/tginject in the research repo) dlopen()s this library into the
+ * camera and then calls camfov_arm() with a config file path; the same code path as the
+ * preload then runs, from whatever point the process has reached. Keys are the env
+ * names without the prefix, one per line: geom, w, h, res, timing, ports, lvh, fov, log.
+ * Anything not given keeps its default. */
+static void trim(char **b, char **e) {
+    while (*b < *e && (**b == ' ' || **b == '\t')) (*b)++;
+    while (*e > *b && ((*e)[-1] == ' ' || (*e)[-1] == '\t' || (*e)[-1] == '\r')) (*e)--;
+}
+
+__attribute__((visibility("default"))) int camfov_arm(const char *path);
+__attribute__((visibility("default"))) int camfov_arm(const char *path) {
+    if (!path || !*path || !is_camera_process()) return -2;
+    int fd = (int)syscall(__NR_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -3;
+    static char buf[2048];
+    ssize_t got = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (got <= 0) return -3;
+    buf[got] = 0;
+
+    const char *geom = NULL;
+    unsigned w = 0, h = 0;
+    for (char *line = buf; line && *line;) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        char *eq = strchr(line, '=');
+        if (eq) {
+            char *k = line, *ke = eq, *v = eq + 1, *ve = eq + 1 + strlen(eq + 1);
+            *eq = 0;
+            trim(&k, &ke);
+            *ke = 0;
+            trim(&v, &ve);
+            *ve = 0;
+            if (!strcmp(k, "geom")) geom = v;
+            else if (!strcmp(k, "w")) w = (unsigned)strtoul(v, NULL, 10);
+            else if (!strcmp(k, "h")) h = (unsigned)strtoul(v, NULL, 10);
+            else if (!strcmp(k, "res")) g_res = strcmp(v, "0") != 0;
+            else if (!strcmp(k, "timing")) g_timing = strcmp(v, "0") != 0;
+            else if (!strcmp(k, "ports")) g_ports = strcmp(v, "0") != 0;
+            else if (!strcmp(k, "lvh")) g_lvh = atoi(v);
+            else if (!strcmp(k, "fov")) g_fov = atoi(v);
+            else if (!strcmp(k, "log")) snprintf(g_log_path, sizeof g_log_path, "%s", v);
+            else if (!strcmp(k, "wait")) g_wait_ms = atoi(v);
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    for (unsigned i = 0; i < sizeof GEOMETRIES / sizeof GEOMETRIES[0]; i++)
+        if (geom && !strcmp(GEOMETRIES[i].name, geom)) g_geom = &GEOMETRIES[i];
+    if (!g_geom)
+        for (unsigned i = 0; i < sizeof GEOMETRIES / sizeof GEOMETRIES[0]; i++)
+            if (GEOMETRIES[i].w == w && GEOMETRIES[i].h == h) g_geom = &GEOMETRIES[i];
+    if (!g_geom) {
+        logf_("camfov: geometry '%s' (%ux%u) is not one of the presets: not arming",
+              geom ? geom : "", w, h);
+        return -4;
+    }
+    g_ready = 1;
+    g_on = 1;
+    logf_("camfov: armed by camfov_arm(%s) at %ux%u (pid %d)", path, g_geom->w, g_geom->h,
+          (int)getpid());
+    patch_librcam_if_loaded();
+    patch_if_loaded();
+    patch_caminfo_if_loaded();
+    if (g_res) hook_stream_configs();
+    if (g_wait_ms > 0 && !g_fail && !(g_lumap && g_patched && (g_cinfo || !g_ports))) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, arm_watch, NULL) == 0) pthread_detach(th);
+        else logf_("camfov: cannot start the arming thread: %s", strerror(errno));
+    }
+    return (g_fail ? -5 : 0);
 }
