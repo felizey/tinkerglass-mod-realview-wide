@@ -1184,27 +1184,37 @@ static void *libc_sym(const char *name) {
  * its PLT slot, which resolves to libc's definition in an injected (non-preloaded)
  * process - installing that address would be a no-op. A static function's address is
  * the code itself. */
+static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
+static int (*real_ioctl)(int, unsigned long, void *);
+static int (*real_open2)(const char *, int);
+static FILE *(*real_fopen)(const char *, const char *);
+
+/* Resolved once, at arm time: resolving from inside a hook re-enters bionic's linker
+ * whenever the intercepted call is itself part of a dlopen() - mmap is - and crashes. */
+static void resolve_real(void) {
+    if (!real_mmap) real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))libc_sym("mmap");
+    if (!real_ioctl) real_ioctl = (int (*)(int, unsigned long, void *))libc_sym("ioctl");
+    if (!real_open2) real_open2 = (int (*)(const char *, int))libc_sym("__open_2");
+    if (!real_fopen) real_fopen = (FILE *(*)(const char *, const char *))libc_sym("fopen");
+}
+
 static int camfov_open2(const char *path, int flags) {
     ensure_init();
-    static int (*real)(const char *, int);
     int fd = serve_config(path);
     if (fd >= 0) return fd;
-    if (!real) real = (int (*)(const char *, int))libc_sym("__open_2");
-    return real ? real(path, flags) : -1;
+    return real_open2 ? real_open2(path, flags) : -1;
 }
 
 /* Same for the stdio path: the framework reads the stream-group configs with fopen. */
 static FILE *camfov_fopen(const char *path, const char *mode) {
     ensure_init();
-    static FILE *(*real)(const char *, const char *);
     int fd = serve_config(path);
     if (fd >= 0) {
         FILE *f = fdopen(fd, mode);
         if (f) return f;
         close(fd);
     }
-    if (!real) real = (FILE *(*)(const char *, const char *))libc_sym("fopen");
-    return real ? real(path, mode) : NULL;
+    return real_fopen ? real_fopen(path, mode) : NULL;
 }
 
 /*
@@ -1223,9 +1233,7 @@ static struct { int fd; unsigned long off; void *addr; size_t len; } g_mmaps[MAX
 static int g_nmmaps, g_dumped;
 
 static void *camfov_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
-    static void *(*real)(void *, size_t, int, int, int, off_t);
-    if (!real) real = (void *(*)(void *, size_t, int, int, int, off_t))libc_sym("mmap");
-    void *p = real ? real(addr, len, prot, flags, fd, off) : MAP_FAILED;
+    void *p = real_mmap ? real_mmap(addr, len, prot, flags, fd, off) : MAP_FAILED;
     if (p != MAP_FAILED && g_on && len >= (1u << 20) && g_nmmaps < MAX_MMAPS) {
         g_mmaps[g_nmmaps].fd = fd;
         g_mmaps[g_nmmaps].off = (unsigned long)off;
@@ -1275,10 +1283,6 @@ static void dump_frame(const void *src, size_t len) {
 #define VDEV_FMT_REQ 0xC0585605ul
 
 static int camfov_ioctl(int fd, unsigned long req, void *arg) {
-    static int (*real)(int, unsigned long, void *);
-    if (g_on && g_mmapdump[0] && req == VIDIOC_DQBUF_REQ && arg && !real) {
-        /* resolve before the call so the dump path never calls into the hook again */
-    }
     if (g_on && g_vioctl && req == VDEV_FMT_REQ && arg) {
         uint32_t *w = (uint32_t *)((uint8_t *)arg + 0x08);
         uint32_t *h = (uint32_t *)((uint8_t *)arg + 0x0c);
@@ -1288,8 +1292,7 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
             *h = g_geom->h;
         }
     }
-    if (!real) real = (int (*)(int, unsigned long, void *))libc_sym("ioctl");
-    int rc = real ? real(fd, req, arg) : -1;
+    int rc = real_ioctl ? real_ioctl(fd, req, arg) : -1;
     if (g_on && g_iotrace && g_iotrace_n < 80) {
         logf_("camfov: ioctl fd %d req %#lx -> %d", fd, req, rc);
         g_iotrace_n++;
@@ -1323,9 +1326,17 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
                   p_used, p_len, (unsigned long long)p_m, g_nmmaps);
             size_t len = p_used ? p_used : p_len;
             const void *src = NULL;
+            void *own = NULL;
+            size_t ownlen = 0;
             if (p_m >= 0x10000)                     /* a user pointer */
                 src = (const void *)(uintptr_t)p_m;
-            else if (len) {                          /* an mmap offset */
+            else if (memory == 4 && p_m) {           /* V4L2_MEMORY_DMABUF: mmap it once */
+                unsigned fd_idx = (unsigned)(uint32_t)p_m;
+                ownlen = (len + 4095) & ~(size_t)4095;
+                own = camfov_mmap(NULL, ownlen, PROT_READ, MAP_SHARED, (int)fd_idx, 0);
+                if (own != MAP_FAILED) src = own;
+                else logf_("camfov: mmap of dmabuf fd %u failed: %s", fd_idx, strerror(errno));
+            } else if (len) {                        /* an mmap offset */
                 size_t mlen = 0;
                 src = frame_addr((uint32_t)p_m, -1, len, &mlen);
             }
@@ -1337,6 +1348,7 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
                     dump_frame(src, len);
                 }
             }
+            if (own && own != MAP_FAILED) munmap(own, ownlen);
         }
     }
     return rc;
@@ -1460,6 +1472,7 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
     g_on = 1;
     logf_("camfov: armed by camfov_arm(%s) at %ux%u (pid %d)", path, g_geom->w, g_geom->h,
           (int)getpid());
+    resolve_real();
     patch_librcam_if_loaded();
     preload_sensor_lib();
     patch_if_loaded();
