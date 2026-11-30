@@ -281,6 +281,9 @@ static int g_fov = -1;                 /* "fov_ctrl" in the camera's default pro
 static int g_wait_ms;                  /* how long an injected arm keeps looking for the libraries */
 static int g_preload;                  /* map the sensor library ourselves, before the camera does */
 static int g_vioctl;                   /* rewrite the VI format request to the selected geometry */
+static char g_mmapdump[128];            /* write one dequeued VI buffer here (diagnostic) */
+static int g_iotrace, g_iotrace_n;      /* log the first ioctl requests (diagnostic) */
+static int g_dumpskip;                  /* dequeues to skip before writing the frame */
 static int g_cinfo;                    /* the cam-info plugin's port records are patched */
 
 /* The camera's default property tree carries the still/video user settings, `fov_ctrl`
@@ -870,6 +873,7 @@ static int hook_import(const char *suffix, const char *sym, void *hook) {
 }
 
 /* Wrappers installed into already-loaded modules (see hook_import). */
+static void *camfov_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
 static int camfov_open2(const char *path, int flags);
 static FILE *camfov_fopen(const char *path, const char *mode);
 static int camfov_ioctl(int fd, unsigned long req, void *arg);
@@ -897,13 +901,32 @@ static void preload_sensor_lib(void) {
     patch_if_loaded();
 }
 
-/* librcam is the module that issues the VI format ioctl; it is mapped from the start. */
-static int g_vioctl_hooked;
+/* librcam is the module that issues the VI format ioctl and maps the frame buffers; it is
+ * mapped from the start. */
+/* Hook every loaded module that imports `sym`. A single library is not enough: the VI is
+ * reached through half a dozen layers (frog, sensor_phy, mdev, dcam_base ...) and which one
+ * issues the ioctl is not obvious from the log. */
+static int hook_all_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct { const char *sym; void *hook; int n; } *w = data;
+    const char *name = info->dlpi_name;
+    if (!name || !*name) return 0;
+    struct hook_want hw = {name + strlen(name), "", w->hook, 0, NULL};
+    /* hook_import() matches on a suffix; pass the module's own name as the suffix */
+    if (hook_import(name, w->sym, w->hook) == 1) w->n++;
+    (void)hw;
+    return 0;
+}
+
+static int g_io_hooked;
 static void hook_vdev_format(void) {
-    if (g_vioctl_hooked || !g_on || !g_vioctl) return;
-    int r = hook_import(LIBRCAM_LIB, "ioctl", (void *)&camfov_ioctl);
-    if (r == 1) g_vioctl_hooked = 1;
-    else if (r < 0) logf_("camfov: %s does not import ioctl", LIBRCAM_LIB);
+    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace)) return;
+    struct { const char *sym; void *hook; int n; } w = {"ioctl", (void *)&camfov_ioctl, 0};
+    dl_iterate_phdr(hook_all_cb, &w);
+    struct { const char *sym; void *hook; int n; } m = {"mmap", (void *)&camfov_mmap, 0};
+    if (g_mmapdump[0]) dl_iterate_phdr(hook_all_cb, &m);
+    if (w.n > 0) g_io_hooked = 1;
+    logf_("camfov: ioctl hook in %d module(s), mmap in %d", w.n, m.n);
 }
 
 /* The stream-group configs are read by the framework's config parser, not by librcam,
@@ -951,7 +974,8 @@ static void *arm_watch(void *arg) {
         patch_caminfo_if_loaded();
         hook_stream_configs();
         hook_vdev_format();
-        if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) &&
+        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace) || g_io_hooked;
+        if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) && io_done &&
                        (!g_res || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0])))
             break;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1183,6 +1207,67 @@ static FILE *camfov_fopen(const char *path, const char *mode) {
     return real ? real(path, mode) : NULL;
 }
 
+/*
+ * One frame out of the pipeline.
+ *
+ * The output ports are V4L2 video nodes (/dev/video3,4): librcam mmap()s the buffers and
+ * cycles them with DQBUF/QBUF, so the address of a dequeued frame is already known - no
+ * scanning of the process's ION pools, which is what wedged the interconnect once. Keep
+ * the mmap() results, and on a DQBUF write `bytesused` bytes of the matching buffer to a
+ * file. The camera's own domain can write next to the files it already writes.
+ */
+#define MAX_MMAPS 192
+#define VIDIOC_DQBUF_REQ 0xC0585611ul
+
+static struct { int fd; unsigned long off; void *addr; size_t len; } g_mmaps[MAX_MMAPS];
+static int g_nmmaps, g_dumped;
+
+static void *camfov_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    static void *(*real)(void *, size_t, int, int, int, off_t);
+    if (!real) real = (void *(*)(void *, size_t, int, int, int, off_t))libc_sym("mmap");
+    void *p = real ? real(addr, len, prot, flags, fd, off) : MAP_FAILED;
+    if (p != MAP_FAILED && g_on && len >= (1u << 20) && g_nmmaps < MAX_MMAPS) {
+        g_mmaps[g_nmmaps].fd = fd;
+        g_mmaps[g_nmmaps].off = (unsigned long)off;
+        g_mmaps[g_nmmaps].addr = p;
+        g_mmaps[g_nmmaps].len = len;
+        g_nmmaps++;
+    }
+    return p;
+}
+
+/* The buffer librcam just dequeued, by offset (MMAP) or by size (a dmabuf fd it mapped). */
+static const void *frame_addr(uint32_t m_off, uint32_t m_fd, uint32_t bytesused, size_t *len) {
+    for (int i = 0; i < g_nmmaps; i++)
+        if (g_mmaps[i].off == (unsigned long)m_off && g_mmaps[i].len >= bytesused) {
+            *len = g_mmaps[i].len;
+            return g_mmaps[i].addr;
+        }
+    for (int i = 0; i < g_nmmaps; i++)
+        if (g_mmaps[i].fd == (int)m_fd && g_mmaps[i].len >= bytesused) {
+            *len = g_mmaps[i].len;
+            return g_mmaps[i].addr;
+        }
+    return NULL;
+}
+
+static void dump_frame(const void *src, size_t len) {
+    int fd = (int)syscall(__NR_openat, AT_FDCWD, g_mmapdump,
+                          O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        logf_("camfov: cannot create %s: %s", g_mmapdump, strerror(errno));
+        return;
+    }
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = write(fd, (const char *)src + done, len - done);
+        if (w <= 0) break;
+        done += (size_t)w;
+    }
+    close(fd);
+    logf_("camfov: wrote %zu bytes to %s", done, g_mmapdump);
+}
+
 /* The VI format request: ioctl(0xC0585605) with width at +0x08, height at +0x0c and the
  * fourcc at +0x10 in an 88-byte struct. Rewriting it makes the driver take the wide
  * frame instead of the stock 1920x814; it is the last userspace side of the geometry,
@@ -1191,6 +1276,9 @@ static FILE *camfov_fopen(const char *path, const char *mode) {
 
 static int camfov_ioctl(int fd, unsigned long req, void *arg) {
     static int (*real)(int, unsigned long, void *);
+    if (g_on && g_mmapdump[0] && req == VIDIOC_DQBUF_REQ && arg && !real) {
+        /* resolve before the call so the dump path never calls into the hook again */
+    }
     if (g_on && g_vioctl && req == VDEV_FMT_REQ && arg) {
         uint32_t *w = (uint32_t *)((uint8_t *)arg + 0x08);
         uint32_t *h = (uint32_t *)((uint8_t *)arg + 0x0c);
@@ -1201,7 +1289,57 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
         }
     }
     if (!real) real = (int (*)(int, unsigned long, void *))libc_sym("ioctl");
-    return real ? real(fd, req, arg) : -1;
+    int rc = real ? real(fd, req, arg) : -1;
+    if (g_on && g_iotrace && g_iotrace_n < 80) {
+        logf_("camfov: ioctl fd %d req %#lx -> %d", fd, req, rc);
+        g_iotrace_n++;
+    }
+    if (rc == 0 && g_on && g_mmapdump[0] && req == VIDIOC_DQBUF_REQ && arg) {
+        /* struct v4l2_buffer, aarch64: index 0x00, type 0x04, bytesused 0x08,
+         * sequence 0x38, memory 0x3c, union m 0x40, length 0x48. The ports are
+         * multi-planar (type 9), so m is a pointer to an array of v4l2_plane and
+         * length is the plane count; a plane is {bytesused, length, m{offset,ptr,fd},
+         * data_offset, reserved[11]} = 0x40 bytes. */
+        const uint8_t *b = arg;
+        uint32_t index = *(const uint32_t *)(b + 0x00);
+        uint32_t type = *(const uint32_t *)(b + 0x04);
+        uint32_t bytesused = *(const uint32_t *)(b + 0x08);
+        uint32_t sequence = *(const uint32_t *)(b + 0x38);
+        uint32_t memory = *(const uint32_t *)(b + 0x3c);
+        uint64_t planes = *(const uint64_t *)(b + 0x40);
+        uint32_t nplanes = *(const uint32_t *)(b + 0x48);
+        if (!g_dumped) {
+            uint32_t p_used = 0, p_len = 0;
+            uint64_t p_m = 0;
+            if (type == 9 && planes && nplanes) {
+                const uint8_t *pl = (const uint8_t *)(uintptr_t)planes;
+                p_used = *(const uint32_t *)(pl + 0x00);
+                p_len = *(const uint32_t *)(pl + 0x04);
+                p_m = *(const uint64_t *)(pl + 0x08);
+            }
+            logf_("camfov: dqbuf fd %d index %u type %u seq %u used %u memory %u planes %u "
+                  "n %u | plane0 used %u len %u m %#llx (mmaps %d)",
+                  fd, index, type, sequence, bytesused, memory, (unsigned)!!planes, nplanes,
+                  p_used, p_len, (unsigned long long)p_m, g_nmmaps);
+            size_t len = p_used ? p_used : p_len;
+            const void *src = NULL;
+            if (p_m >= 0x10000)                     /* a user pointer */
+                src = (const void *)(uintptr_t)p_m;
+            else if (len) {                          /* an mmap offset */
+                size_t mlen = 0;
+                src = frame_addr((uint32_t)p_m, -1, len, &mlen);
+            }
+            if (src && len >= 65536) {
+                if (g_dumpskip > 0) {
+                    g_dumpskip--;
+                } else {
+                    g_dumped = 1;
+                    dump_frame(src, len);
+                }
+            }
+        }
+    }
+    return rc;
 }
 
 /* bionic's fortify entry point: the camera libraries import this one. */
@@ -1302,6 +1440,9 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
             else if (!strcmp(k, "wait")) g_wait_ms = atoi(v);
             else if (!strcmp(k, "preload")) g_preload = strcmp(v, "0") != 0;
             else if (!strcmp(k, "vioctl")) g_vioctl = strcmp(v, "0") != 0;
+            else if (!strcmp(k, "mmapdump")) snprintf(g_mmapdump, sizeof g_mmapdump, "%s", v);
+            else if (!strcmp(k, "iotrace")) g_iotrace = strcmp(v, "0") != 0;
+            else if (!strcmp(k, "dumpafter")) g_dumpskip = atoi(v);
         }
         line = nl ? nl + 1 : NULL;
     }
