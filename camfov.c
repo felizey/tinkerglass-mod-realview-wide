@@ -279,6 +279,8 @@ static int g_ports = 1;                /* patch the liveview port descriptors */
 static int g_lvh;                      /* liveview output height; 0 = leave the configs alone */
 static int g_fov = -1;                 /* "fov_ctrl" in the camera's default property tree; -1 = leave it */
 static int g_wait_ms;                  /* how long an injected arm keeps looking for the libraries */
+static int g_preload;                  /* map the sensor library ourselves, before the camera does */
+static int g_vioctl;                   /* rewrite the VI format request to the selected geometry */
 static int g_cinfo;                    /* the cam-info plugin's port records are patched */
 
 /* The camera's default property tree carries the still/video user settings, `fov_ctrl`
@@ -867,11 +869,50 @@ static int hook_import(const char *suffix, const char *sym, void *hook) {
     return -1;
 }
 
+/* Wrappers installed into already-loaded modules (see hook_import). */
+static int camfov_open2(const char *path, int flags);
+static FILE *camfov_fopen(const char *path, const char *mode);
+static int camfov_ioctl(int fd, unsigned long req, void *arg);
+
+/*
+ * Map the sensor library before the camera does.
+ *
+ * librcam dlopen()s it ~0.9 s into the start and copies output_info's geometry into its
+ * readout info within a few ms; an injection that attaches at ~0.7 s cannot reliably be
+ * faster than that copy. Loading the library first turns the race into a no-op: the
+ * camera's own dlopen() then returns this mapping (bionic does not re-run constructors),
+ * and it reads tables that were patched long before.
+ */
+static void preload_sensor_lib(void) {
+    if (!g_preload || !g_on || g_fail || g_patched) return;
+    struct find_ctx c = {0};
+    dl_iterate_phdr(find_lib, &c);
+    if (c.base) return;                              /* already mapped by the camera */
+    void *h = dlopen("/system/lib64/libsensor_hi556.so", RTLD_NOW);
+    if (!h) {
+        logf_("camfov: preloading %s failed: %s", SENSOR_LIB, dlerror());
+        return;
+    }
+    logf_("camfov: preloaded %s (handle %p)", SENSOR_LIB, h);
+    patch_if_loaded();
+}
+
+/* librcam is the module that issues the VI format ioctl; it is mapped from the start. */
+static int g_vioctl_hooked;
+static void hook_vdev_format(void) {
+    if (g_vioctl_hooked || !g_on || !g_vioctl) return;
+    int r = hook_import(LIBRCAM_LIB, "ioctl", (void *)&camfov_ioctl);
+    if (r == 1) g_vioctl_hooked = 1;
+    else if (r < 0) logf_("camfov: %s does not import ioctl", LIBRCAM_LIB);
+}
+
 /* The stream-group configs are read by the framework's config parser, not by librcam,
  * and it sits in libraries that are DT_NEEDED (mapped before any injection). Point
  * every module that reads files at our pair of wrappers. */
 static int camfov_open2(const char *path, int flags);
 static FILE *camfov_fopen(const char *path, const char *mode);
+static int camfov_ioctl(int fd, unsigned long req, void *arg);
+static void patch_if_loaded(void);
 
 static const char *const CONF_READERS[] = {
     "libdcam_base.so", "libdcam_frwk.so", "libdcam_camdev.so",
@@ -905,9 +946,11 @@ static void *arm_watch(void *arg) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) {
         patch_librcam_if_loaded();
+        preload_sensor_lib();
         patch_if_loaded();
         patch_caminfo_if_loaded();
         hook_stream_configs();
+        hook_vdev_format();
         if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) &&
                        (!g_res || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0])))
             break;
@@ -1140,6 +1183,27 @@ static FILE *camfov_fopen(const char *path, const char *mode) {
     return real ? real(path, mode) : NULL;
 }
 
+/* The VI format request: ioctl(0xC0585605) with width at +0x08, height at +0x0c and the
+ * fourcc at +0x10 in an 88-byte struct. Rewriting it makes the driver take the wide
+ * frame instead of the stock 1920x814; it is the last userspace side of the geometry,
+ * so it is only meaningful together with a sensor and buffers of the same size. */
+#define VDEV_FMT_REQ 0xC0585605ul
+
+static int camfov_ioctl(int fd, unsigned long req, void *arg) {
+    static int (*real)(int, unsigned long, void *);
+    if (g_on && g_vioctl && req == VDEV_FMT_REQ && arg) {
+        uint32_t *w = (uint32_t *)((uint8_t *)arg + 0x08);
+        uint32_t *h = (uint32_t *)((uint8_t *)arg + 0x0c);
+        if (*w != g_geom->w || *h != g_geom->h) {
+            logf_("camfov: vdev_format %ux%u -> %ux%u", *w, *h, g_geom->w, g_geom->h);
+            *w = g_geom->w;
+            *h = g_geom->h;
+        }
+    }
+    if (!real) real = (int (*)(int, unsigned long, void *))libc_sym("ioctl");
+    return real ? real(fd, req, arg) : -1;
+}
+
 /* bionic's fortify entry point: the camera libraries import this one. */
 __attribute__((visibility("default"))) int __open_2(const char *path, int flags) {
     return camfov_open2(path, flags);
@@ -1236,6 +1300,8 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
             else if (!strcmp(k, "fov")) g_fov = atoi(v);
             else if (!strcmp(k, "log")) snprintf(g_log_path, sizeof g_log_path, "%s", v);
             else if (!strcmp(k, "wait")) g_wait_ms = atoi(v);
+            else if (!strcmp(k, "preload")) g_preload = strcmp(v, "0") != 0;
+            else if (!strcmp(k, "vioctl")) g_vioctl = strcmp(v, "0") != 0;
         }
         line = nl ? nl + 1 : NULL;
     }
@@ -1254,9 +1320,11 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
     logf_("camfov: armed by camfov_arm(%s) at %ux%u (pid %d)", path, g_geom->w, g_geom->h,
           (int)getpid());
     patch_librcam_if_loaded();
+    preload_sensor_lib();
     patch_if_loaded();
     patch_caminfo_if_loaded();
     if (g_res) hook_stream_configs();
+    hook_vdev_format();
     if (g_wait_ms > 0 && !g_fail && !(g_lumap && g_patched && (g_cinfo || !g_ports))) {
         pthread_t th;
         if (pthread_create(&th, NULL, arm_watch, NULL) == 0) pthread_detach(th);
