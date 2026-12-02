@@ -305,6 +305,7 @@ static int g_fll;                       /* sensor frame length in lines (0x0006/
 static int g_padzero;                   /* zero each capture buffer from this column on, once */
 static int g_center;                    /* image width: centre it in every frame, clear the rest */
 static int g_i2ctrace;                  /* log the sensor's i2c writes (diagnostic) */
+static int g_croptrace, g_croptrace_n;   /* log ioctls whose argument carries the liveview crop (diagnostic) */
 /* Extra 16-bit sensor registers to change in flight: i2cset = reg:from:to,... A write is
  * changed only when it carries exactly `from` (logged either way). */
 static struct { uint16_t reg, from, to; } g_i2cset[32];
@@ -892,12 +893,13 @@ static int hook_import_cb(struct dl_phdr_info *info, size_t size, void *data) {
 
 /* Returns 1 when the module is mapped and the slot is ours, 0 when it is not mapped
  * yet (a later attempt), -1 when the module has no such import. */
+static int g_hook_quiet;                 /* re-hook passes: no per-module noise */
 static int hook_import(const char *suffix, const char *sym, void *hook) {
     struct hook_want w = {suffix, sym, hook, 0, NULL};
     dl_iterate_phdr(hook_import_cb, &w);
     if (w.done) return 1;
     if (!w.mod) return 0;
-    logf_("camfov: %s does not import %s", suffix, sym);
+    if (!g_hook_quiet) logf_("camfov: %s does not import %s", suffix, sym);
     return -1;
 }
 
@@ -947,15 +949,33 @@ static int hook_all_cb(struct dl_phdr_info *info, size_t size, void *data) {
     return 0;
 }
 
+/* The ISP plugins (frog, stream filters) are dlopen'ed when a liveview opens, long after
+ * the arming window: with croptrace, keep hooking modules that appear, for 3 minutes. */
+static void *crop_rehook(void *arg) {
+    (void)arg;
+    g_hook_quiet = 1;
+    for (int i = 0; i < 600; i++) {
+        struct { const char *sym; void *hook; int n; } w = {"ioctl", (void *)&camfov_ioctl, 0};
+        dl_iterate_phdr(hook_all_cb, &w);
+        struct timespec sl = {0, 300000000L};
+        nanosleep(&sl, NULL);
+    }
+    return NULL;
+}
+
 static int g_io_hooked;
 static void hook_vdev_format(void) {
-    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace && !g_expo && g_again < 0 && !g_fll && !g_padzero && !g_center && !g_i2ctrace && !g_ni2cset && !g_ni2cafter)) return;
+    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace && !g_expo && g_again < 0 && !g_fll && !g_padzero && !g_center && !g_i2ctrace && !g_ni2cset && !g_ni2cafter && !g_croptrace)) return;
     struct { const char *sym; void *hook; int n; } w = {"ioctl", (void *)&camfov_ioctl, 0};
     dl_iterate_phdr(hook_all_cb, &w);
     struct { const char *sym; void *hook; int n; } m = {"mmap", (void *)&camfov_mmap, 0};
     if (g_mmapdump[0]) dl_iterate_phdr(hook_all_cb, &m);
     if (w.n > 0) g_io_hooked = 1;
     logf_("camfov: ioctl hook in %d module(s), mmap in %d", w.n, m.n);
+    if (g_croptrace && g_io_hooked) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, crop_rehook, NULL) == 0) pthread_detach(t);
+    }
 }
 
 /* The stream-group configs are read by the framework's config parser, not by librcam,
@@ -1003,7 +1023,7 @@ static void *arm_watch(void *arg) {
         patch_caminfo_if_loaded();
         hook_stream_configs();
         hook_vdev_format();
-        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_fll || g_padzero || g_center || g_i2ctrace || g_ni2cset || g_ni2cafter) || g_io_hooked;
+        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_fll || g_padzero || g_center || g_i2ctrace || g_ni2cset || g_ni2cafter || g_croptrace) || g_io_hooked;
         if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) && io_done &&
                        (!g_res || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0])))
             break;
@@ -1468,7 +1488,46 @@ static void pad_zero(const void *arg) {
     logf_("camfov: pad: buffer fd %d zeroed from column %d (%zu rows)", fd, g_padzero, rows);
 }
 
+/*
+ * Where does the liveview crop (1420 x 799 at x 250, y 7 of the 1920 x 814 frame) reach the
+ * hardware? Scan every ioctl argument for it: u32 or u16 1420 within 16 bytes of 799, or of
+ * 250. A hit names the request, the calling module and the bytes around it. Diagnostic.
+ */
+static int crop_hit(const uint8_t *a, size_t n, int w) {
+    for (size_t i = 0; i + (size_t)w <= n; i += (size_t)w) {
+        uint32_t v = w == 4 ? *(const uint32_t *)(a + i) : *(const uint16_t *)(a + i);
+        if (v != 1420) continue;
+        size_t lo = i >= 16 ? i - 16 : 0, hi = i + 16 + (size_t)w <= n ? i + 16 + (size_t)w : n;
+        for (size_t j = lo; j + (size_t)w <= hi; j += (size_t)w) {
+            uint32_t u = w == 4 ? *(const uint32_t *)(a + j) : *(const uint16_t *)(a + j);
+            if (u == 799 || u == 798 || u == 800 || u == 250) return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void crop_trace(int fd, unsigned long req, const void *arg, const void *caller, int rc, int after) {
+    if (!arg || g_croptrace_n >= 64) return;
+    size_t n = (req >> 16) & 0x3fff;                 /* _IOC_SIZE */
+    if (n < 8) return;
+    const uint8_t *a = arg;
+    int at = crop_hit(a, n, 4), w = 4;
+    if (at < 0) { at = crop_hit(a, n, 2); w = 2; }
+    if (at < 0) return;
+    Dl_info di = {0};
+    dladdr(caller, &di);
+    char hex[3 * 64 + 1];
+    size_t lo = at >= 24 ? (size_t)at - 24 : 0, k = 0;
+    for (size_t j = lo; j < n && j < lo + 64; j++) k += (size_t)snprintf(hex + k, sizeof hex - k, "%02x ", a[j]);
+    hex[k] = 0;
+    logf_("camfov: crop? ioctl fd %d req %#lx size %zu u%d 1420 at +%#x (%s) from %s+%#lx -> %d: [+%#zx] %s",
+          fd, req, n, w * 8, at, after ? "after" : "before", di.dli_fname ? di.dli_fname : "?",
+          (unsigned long)((uintptr_t)caller - (uintptr_t)di.dli_fbase), rc, lo, hex);
+    g_croptrace_n++;
+}
+
 static int camfov_ioctl(int fd, unsigned long req, void *arg) {
+    if (g_on && g_croptrace) crop_trace(fd, req, arg, __builtin_return_address(0), 0, 0);
     if (g_on && arg && req == I2C_RDWR_REQ && (g_expo > 0 || g_again >= 0 || g_fll > 0 || g_i2ctrace || g_ni2cset || g_ni2cafter)) i2c_write_hook(arg);
     int fmt = g_on && arg && (req == SUBDEV_FMT_REQ || req == VDEV_FMT_REQ);
     int rewrote = 0;
@@ -1509,6 +1568,7 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
                   fd, a[0], a[1], a[2], a[3], a[4], rc);
         g_fmt_logged++;
     }
+    if (g_on && g_croptrace && rc == 0 && (req >> 30) & 2) crop_trace(fd, req, arg, __builtin_return_address(0), rc, 1);
     if (g_on && g_iotrace && g_iotrace_n < 80) {
         logf_("camfov: ioctl fd %d req %#lx -> %d", fd, req, rc);
         g_iotrace_n++;
@@ -1700,6 +1760,7 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
             else if (!strcmp(k, "center")) g_center = atoi(v) > 0 && atoi(v) < 1920 ? atoi(v) : 0;
             else if (!strcmp(k, "padzero")) g_padzero = atoi(v) > 0 && atoi(v) < 1920 ? atoi(v) : 0;
             else if (!strcmp(k, "i2ctrace")) g_i2ctrace = atoi(v);
+            else if (!strcmp(k, "croptrace")) g_croptrace = atoi(v);
         }
         line = nl ? nl + 1 : NULL;
     }
