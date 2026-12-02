@@ -303,6 +303,7 @@ static int g_expo;                      /* sensor coarse integration time in lin
 static int g_again = -1;                /* sensor analog gain register (1 + v/16); -1 = AE's */
 static int g_fll;                       /* sensor frame length in lines (0x0006/7); 0 = AE's */
 static int g_padzero;                   /* zero each capture buffer from this column on, once */
+static int g_center;                    /* image width: centre it in every frame, clear the rest */
 static int g_i2ctrace;                  /* log the sensor's i2c writes (diagnostic) */
 /* Extra 16-bit sensor registers to change in flight: i2cset = reg:from:to,... A write is
  * changed only when it carries exactly `from` (logged either way). */
@@ -948,7 +949,7 @@ static int hook_all_cb(struct dl_phdr_info *info, size_t size, void *data) {
 
 static int g_io_hooked;
 static void hook_vdev_format(void) {
-    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace && !g_expo && g_again < 0 && !g_fll && !g_padzero && !g_i2ctrace && !g_ni2cset && !g_ni2cafter)) return;
+    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace && !g_expo && g_again < 0 && !g_fll && !g_padzero && !g_center && !g_i2ctrace && !g_ni2cset && !g_ni2cafter)) return;
     struct { const char *sym; void *hook; int n; } w = {"ioctl", (void *)&camfov_ioctl, 0};
     dl_iterate_phdr(hook_all_cb, &w);
     struct { const char *sym; void *hook; int n; } m = {"mmap", (void *)&camfov_mmap, 0};
@@ -1002,7 +1003,7 @@ static void *arm_watch(void *arg) {
         patch_caminfo_if_loaded();
         hook_stream_configs();
         hook_vdev_format();
-        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_fll || g_padzero || g_i2ctrace || g_ni2cset || g_ni2cafter) || g_io_hooked;
+        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_fll || g_padzero || g_center || g_i2ctrace || g_ni2cset || g_ni2cafter) || g_io_hooked;
         if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) && io_done &&
                        (!g_res || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0])))
             break;
@@ -1400,6 +1401,48 @@ static void i2c_write_hook(void *arg) {
 #define DMA_BUF_SYNC_REQ 0x40086200ul
 static int g_padded_fds[32], g_npadded;
 
+/* Every frame of the padded mode, in the dequeued buffer before the ISP sees it: move each
+ * row's image (the first g_center pixels) to the middle of the 1920-pixel line, clear both
+ * sides, and repeat the last good row over the sensor's bad last row. The shift is even, so
+ * the Bayer phase is kept. Buffers are mapped once and kept. */
+static struct { int fd; uint8_t *p; uint32_t len; } g_cmaps[32];
+static int g_ncmaps, g_centered;
+
+static void center_frame(const void *arg) {
+    const uint8_t *b = arg;
+    if (*(const uint32_t *)(b + 0x04) != 9 || *(const uint32_t *)(b + 0x3c) != 4) return;
+    uint64_t planes = *(const uint64_t *)(b + 0x40);
+    if (!planes || !*(const uint32_t *)(b + 0x48)) return;
+    const uint8_t *pl = (const uint8_t *)(uintptr_t)planes;
+    uint32_t len = *(const uint32_t *)(pl + 0x04);
+    int fd = (int)*(const uint32_t *)(pl + 0x08);
+    const size_t stride = 1920 * 2;
+    if (len < stride || len % stride || !real_mmap || !real_ioctl) return;
+    uint8_t *p = NULL;
+    for (int i = 0; i < g_ncmaps; i++) if (g_cmaps[i].fd == fd && g_cmaps[i].len == len) p = g_cmaps[i].p;
+    if (!p) {
+        if (g_ncmaps >= (int)(sizeof g_cmaps / sizeof g_cmaps[0])) return;
+        p = real_mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) { logf_("camfov: center: mmap fd %d: %s", fd, strerror(errno)); return; }
+        g_cmaps[g_ncmaps].fd = fd; g_cmaps[g_ncmaps].p = p; g_cmaps[g_ncmaps].len = len; g_ncmaps++;
+        logf_("camfov: center: mapped buffer fd %d", fd);
+    }
+    size_t w = (size_t)g_center * 2, shift = ((1920 - (size_t)g_center) / 2) & ~(size_t)1;
+    size_t off = shift * 2, rows = len / stride;
+    uint64_t sync = 3;                                   /* START | READ | WRITE */
+    real_ioctl(fd, DMA_BUF_SYNC_REQ, &sync);
+    for (size_t r = 0; r < rows; r++) {
+        uint8_t *row = p + r * stride;
+        memmove(row + off, row, w);
+        memset(row, 0, off);
+        memset(row + off + w, 0, stride - off - w);
+    }
+    if (rows >= 2) memcpy(p + (rows - 1) * stride, p + (rows - 2) * stride, stride);
+    sync = 3 | 4;                                        /* END | READ | WRITE */
+    real_ioctl(fd, DMA_BUF_SYNC_REQ, &sync);
+    if (!g_centered++) logf_("camfov: center: first frame, image %d px moved by %zu", g_center, shift);
+}
+
 static void pad_zero(const void *arg) {
     const uint8_t *b = arg;
     if (*(const uint32_t *)(b + 0x04) != 9 || *(const uint32_t *)(b + 0x3c) != 4) return;   /* mplane, dmabuf */
@@ -1470,7 +1513,8 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
         logf_("camfov: ioctl fd %d req %#lx -> %d", fd, req, rc);
         g_iotrace_n++;
     }
-    if (rc == 0 && g_on && g_padzero > 0 && req == VIDIOC_DQBUF_REQ && arg) pad_zero(arg);
+    if (rc == 0 && g_on && g_center > 0 && req == VIDIOC_DQBUF_REQ && arg) center_frame(arg);
+    else if (rc == 0 && g_on && g_padzero > 0 && req == VIDIOC_DQBUF_REQ && arg) pad_zero(arg);
     if (rc == 0 && g_on && g_mmapdump[0] && req == VIDIOC_DQBUF_REQ && arg) {
         /* struct v4l2_buffer, aarch64: index 0x00, type 0x04, bytesused 0x08,
          * sequence 0x38, memory 0x3c, union m 0x40, length 0x48. The ports are
@@ -1653,6 +1697,7 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
             }
             else if (!strcmp(k, "again")) g_again = atoi(v) > 255 ? 255 : atoi(v);
             else if (!strcmp(k, "fll")) g_fll = atoi(v);
+            else if (!strcmp(k, "center")) g_center = atoi(v) > 0 && atoi(v) < 1920 ? atoi(v) : 0;
             else if (!strcmp(k, "padzero")) g_padzero = atoi(v) > 0 && atoi(v) < 1920 ? atoi(v) : 0;
             else if (!strcmp(k, "i2ctrace")) g_i2ctrace = atoi(v);
         }
