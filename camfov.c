@@ -300,7 +300,7 @@ static int g_again = -1;                /* sensor analog gain register (1 + v/16
 static int g_i2ctrace;                  /* log the sensor's i2c writes (diagnostic) */
 /* Extra 16-bit sensor registers to change in flight: i2cset = reg:from:to,... A write is
  * changed only when it carries exactly `from` (logged either way). */
-static struct { uint16_t reg, from, to; } g_i2cset[16];
+static struct { uint16_t reg, from, to; } g_i2cset[32];
 static int g_ni2cset;
 /* Extra 8-bit sensor writes issued right after the sensor writes a trigger register:
  * i2cafter = trigger:reg:value,... (diagnostic: e.g. the test pattern generator). */
@@ -1597,7 +1597,7 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
                 }
             }
             else if (!strcmp(k, "i2cset")) {
-                for (char *t = v; t && *t && g_ni2cset < 16;) {
+                for (char *t = v; t && *t && g_ni2cset < 32;) {
                     unsigned r, a, b;
                     if (sscanf(t, "%x:%x:%x", &r, &a, &b) == 3) {
                         g_i2cset[g_ni2cset].reg = (uint16_t)r; g_i2cset[g_ni2cset].from = (uint16_t)a;
