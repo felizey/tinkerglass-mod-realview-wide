@@ -164,10 +164,15 @@ static const struct mode_word MODE_1296X722[] = {
     {0x0006, 0x3a8f8, 0x0474, 0x0814},   /* frame_length_lines: 30 fps */
     {0x0a12, 0x3a958, 0x0780, 0x0510},   /* x_output_size 1296 */
     {0x0a14, 0x3a988, 0x032e, 0x02d2},   /* y_output_size 722 */
-    /* Without these two the sensor bins only vertically: a 2x-binned 1444-line window
-     * but 1296 unbinned columns, i.e. the left half of the array (measured). The
-     * mainline binned modes differ from the full-resolution ones in exactly these bits. */
-    {0x0804, 0x3aa48, 0x8400, 0x8408},
+    /* 0x0804 is x_start (output window x offset, Hi-556W datasheet 4.9). DJI's 0x84 = 132
+     * centres a 1920 crop in its 2184-column window; here it would push the 1296-px line
+     * 132 px past its end (filler on the right, and at half-rate MIPI dropped lines). */
+    {0x0804, 0x3aa48, 0x8400, 0x0308},
+    /* 0x0a05 bit 5 = scaler_en: the Bayer scaler halves the width (hscale_mode 0x0a22 = 0
+     * is 1/2). Without it the frame is 2x binned vertically but 1296 unbinned columns.
+     * The rest of the binned mode is outside this table and goes through i2cset: the
+     * MIPI clock divider (0x0f32 0x7067 -> 0x7167, half rate, as the D-PHY timings below
+     * assume) and 0x0b0a 0x8252 -> 0x8259. */
     {0x0a04, 0x3aa78, 0x014a, 0x016a},
     {0x090c, 0x3aaa8, 0x0e62, 0x09c0},
     {0x090e, 0x3aad8, 0x0133, 0x0010},
@@ -295,7 +300,7 @@ static int g_again = -1;                /* sensor analog gain register (1 + v/16
 static int g_i2ctrace;                  /* log the sensor's i2c writes (diagnostic) */
 /* Extra 16-bit sensor registers to change in flight: i2cset = reg:from:to,... A write is
  * changed only when it carries exactly `from` (logged either way). */
-static struct { uint16_t reg, from, to; } g_i2cset[8];
+static struct { uint16_t reg, from, to; } g_i2cset[16];
 static int g_ni2cset;
 /* Extra 8-bit sensor writes issued right after the sensor writes a trigger register:
  * i2cafter = trigger:reg:value,... (diagnostic: e.g. the test pattern generator). */
@@ -1592,7 +1597,7 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
                 }
             }
             else if (!strcmp(k, "i2cset")) {
-                for (char *t = v; t && *t && g_ni2cset < 8;) {
+                for (char *t = v; t && *t && g_ni2cset < 16;) {
                     unsigned r, a, b;
                     if (sscanf(t, "%x:%x:%x", &r, &a, &b) == 3) {
                         g_i2cset[g_ni2cset].reg = (uint16_t)r; g_i2cset[g_ni2cset].from = (uint16_t)a;
