@@ -273,6 +273,10 @@ static const struct geometry GEOMETRIES[] = {
     {"1920x1080", 1920, 1080, MODE_1920X1080, sizeof MODE_1920X1080 / sizeof MODE_1920X1080[0], 0, 0},
     {"1920x1080-nocrop", 1920, 1080, MODE_1920X1080_NOCROP, sizeof MODE_1920X1080_NOCROP / sizeof MODE_1920X1080_NOCROP[0], 0, 0},
     {"1920x1444", 1920, 1444, MODE_1920X1444, sizeof MODE_1920X1444 / sizeof MODE_1920X1444[0], 0, 2068},
+    /* The full field, 2x2-reduced, inside the stock frame: the sensor sends 1296 x 814 (its
+     * mode table is rewritten in flight with i2cset), only the MIPI receiver is told so; the
+     * VI and the ISP keep their 1920 x 814 contract and see the rest of each line as padding. */
+    {"1296x814-pad", 1296, 814, MODE_STOCK, sizeof MODE_STOCK / sizeof MODE_STOCK[0], 0, 0},
 };
 
 /* ---- state ------------------------------------------------------------- */
@@ -297,6 +301,8 @@ static int g_dumpskip;                  /* dequeues to skip before writing the f
 static int g_dumpcount = 1, g_dumpn;    /* frames to write, frames written */
 static int g_expo;                      /* sensor coarse integration time in lines; 0 = AE's */
 static int g_again = -1;                /* sensor analog gain register (1 + v/16); -1 = AE's */
+static int g_fll;                       /* sensor frame length in lines (0x0006/7); 0 = AE's */
+static int g_padzero;                   /* zero each capture buffer from this column on, once */
 static int g_i2ctrace;                  /* log the sensor's i2c writes (diagnostic) */
 /* Extra 16-bit sensor registers to change in flight: i2cset = reg:from:to,... A write is
  * changed only when it carries exactly `from` (logged either way). */
@@ -942,7 +948,7 @@ static int hook_all_cb(struct dl_phdr_info *info, size_t size, void *data) {
 
 static int g_io_hooked;
 static void hook_vdev_format(void) {
-    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace && !g_expo && g_again < 0 && !g_i2ctrace && !g_ni2cset && !g_ni2cafter)) return;
+    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace && !g_expo && g_again < 0 && !g_fll && !g_padzero && !g_i2ctrace && !g_ni2cset && !g_ni2cafter)) return;
     struct { const char *sym; void *hook; int n; } w = {"ioctl", (void *)&camfov_ioctl, 0};
     dl_iterate_phdr(hook_all_cb, &w);
     struct { const char *sym; void *hook; int n; } m = {"mmap", (void *)&camfov_mmap, 0};
@@ -996,7 +1002,7 @@ static void *arm_watch(void *arg) {
         patch_caminfo_if_loaded();
         hook_stream_configs();
         hook_vdev_format();
-        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_i2ctrace || g_ni2cset || g_ni2cafter) || g_io_hooked;
+        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_fll || g_padzero || g_i2ctrace || g_ni2cset || g_ni2cafter) || g_io_hooked;
         if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) && io_done &&
                        (!g_res || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0])))
             break;
@@ -1364,6 +1370,11 @@ static void i2c_write_hook(void *arg) {
             logf_("camfov: i2c %#x reg %#06x = %#06x%s", m->addr, t, cur,
                   cur == g_i2cset[e].from ? " -> rewritten" : " (unexpected, left alone)");
         }
+        if (g_fll > 0)
+            for (unsigned k = 0; k < n; k++) {
+                if (reg + k == 0x0006) m->buf[2 + k] = (uint8_t)(g_fll >> 8);
+                if (reg + k == 0x0007) m->buf[2 + k] = (uint8_t)g_fll;
+            }
         if (g_expo > 0 || g_again >= 0) {
             int changed = 0;
             for (unsigned k = 0; k < n; k++) {
@@ -1381,8 +1392,41 @@ static void i2c_write_hook(void *arg) {
     }
 }
 
+/*
+ * The padded full-field mode: the sensor sends shorter lines than the VI's 1920, so the
+ * rest of every buffer row is never written and would show whatever an earlier frame
+ * left there. Zero it once per capture buffer (a dmabuf; the VI never touches it again).
+ */
+#define DMA_BUF_SYNC_REQ 0x40086200ul
+static int g_padded_fds[32], g_npadded;
+
+static void pad_zero(const void *arg) {
+    const uint8_t *b = arg;
+    if (*(const uint32_t *)(b + 0x04) != 9 || *(const uint32_t *)(b + 0x3c) != 4) return;   /* mplane, dmabuf */
+    uint64_t planes = *(const uint64_t *)(b + 0x40);
+    if (!planes || !*(const uint32_t *)(b + 0x48)) return;
+    const uint8_t *pl = (const uint8_t *)(uintptr_t)planes;
+    uint32_t len = *(const uint32_t *)(pl + 0x04);
+    int fd = (int)*(const uint32_t *)(pl + 0x08);
+    const size_t stride = 1920 * 2;
+    if (len < stride || len % stride || !real_mmap || !real_ioctl) return;
+    for (int i = 0; i < g_npadded; i++) if (g_padded_fds[i] == fd) return;
+    if (g_npadded >= (int)(sizeof g_padded_fds / sizeof g_padded_fds[0])) return;
+    uint8_t *p = real_mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { logf_("camfov: pad: mmap fd %d: %s", fd, strerror(errno)); return; }
+    uint64_t sync = 2;                                   /* START | WRITE */
+    real_ioctl(fd, DMA_BUF_SYNC_REQ, &sync);
+    size_t from = (size_t)g_padzero * 2, rows = len / stride;
+    for (size_t r = 0; r < rows; r++) memset(p + r * stride + from, 0, stride - from);
+    sync = 2 | 4;                                        /* END | WRITE */
+    real_ioctl(fd, DMA_BUF_SYNC_REQ, &sync);
+    munmap(p, len);
+    g_padded_fds[g_npadded++] = fd;
+    logf_("camfov: pad: buffer fd %d zeroed from column %d (%zu rows)", fd, g_padzero, rows);
+}
+
 static int camfov_ioctl(int fd, unsigned long req, void *arg) {
-    if (g_on && arg && req == I2C_RDWR_REQ && (g_expo > 0 || g_again >= 0 || g_i2ctrace || g_ni2cset || g_ni2cafter)) i2c_write_hook(arg);
+    if (g_on && arg && req == I2C_RDWR_REQ && (g_expo > 0 || g_again >= 0 || g_fll > 0 || g_i2ctrace || g_ni2cset || g_ni2cafter)) i2c_write_hook(arg);
     int fmt = g_on && arg && (req == SUBDEV_FMT_REQ || req == VDEV_FMT_REQ);
     int rewrote = 0;
     if (fmt && g_vioctl && (g_geom->w != 1920 || g_geom->h != 814)) {
@@ -1426,6 +1470,7 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
         logf_("camfov: ioctl fd %d req %#lx -> %d", fd, req, rc);
         g_iotrace_n++;
     }
+    if (rc == 0 && g_on && g_padzero > 0 && req == VIDIOC_DQBUF_REQ && arg) pad_zero(arg);
     if (rc == 0 && g_on && g_mmapdump[0] && req == VIDIOC_DQBUF_REQ && arg) {
         /* struct v4l2_buffer, aarch64: index 0x00, type 0x04, bytesused 0x08,
          * sequence 0x38, memory 0x3c, union m 0x40, length 0x48. The ports are
@@ -1607,6 +1652,8 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
                 }
             }
             else if (!strcmp(k, "again")) g_again = atoi(v) > 255 ? 255 : atoi(v);
+            else if (!strcmp(k, "fll")) g_fll = atoi(v);
+            else if (!strcmp(k, "padzero")) g_padzero = atoi(v) > 0 && atoi(v) < 1920 ? atoi(v) : 0;
             else if (!strcmp(k, "i2ctrace")) g_i2ctrace = atoi(v);
         }
         line = nl ? nl + 1 : NULL;
