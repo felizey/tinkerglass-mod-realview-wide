@@ -297,6 +297,10 @@ static int g_i2ctrace;                  /* log the sensor's i2c writes (diagnost
  * changed only when it carries exactly `from` (logged either way). */
 static struct { uint16_t reg, from, to; } g_i2cset[8];
 static int g_ni2cset;
+/* Extra 8-bit sensor writes issued right after the sensor writes a trigger register:
+ * i2cafter = trigger:reg:value,... (diagnostic: e.g. the test pattern generator). */
+static struct { uint16_t trig, reg; uint8_t val; } g_i2cafter[8];
+static int g_ni2cafter, g_after_due, g_after_addr;
 static int g_cinfo;                    /* the cam-info plugin's port records are patched */
 
 /* The camera's default property tree carries the still/video user settings, `fov_ctrl`
@@ -933,7 +937,7 @@ static int hook_all_cb(struct dl_phdr_info *info, size_t size, void *data) {
 
 static int g_io_hooked;
 static void hook_vdev_format(void) {
-    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace && !g_expo && g_again < 0 && !g_i2ctrace && !g_ni2cset)) return;
+    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace && !g_expo && g_again < 0 && !g_i2ctrace && !g_ni2cset && !g_ni2cafter)) return;
     struct { const char *sym; void *hook; int n; } w = {"ioctl", (void *)&camfov_ioctl, 0};
     dl_iterate_phdr(hook_all_cb, &w);
     struct { const char *sym; void *hook; int n; } m = {"mmap", (void *)&camfov_mmap, 0};
@@ -987,7 +991,7 @@ static void *arm_watch(void *arg) {
         patch_caminfo_if_loaded();
         hook_stream_configs();
         hook_vdev_format();
-        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_i2ctrace || g_ni2cset) || g_io_hooked;
+        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_i2ctrace || g_ni2cset || g_ni2cafter) || g_io_hooked;
         if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) && io_done &&
                        (!g_res || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0])))
             break;
@@ -1334,13 +1338,18 @@ static void i2c_write_hook(void *arg) {
         unsigned reg = (unsigned)m->buf[0] << 8 | m->buf[1], n = m->len - 2u;
         /* frame length (0x0006/7) and the exposure/gain block (0x0070-0x007f) only: the
          * sensor's init table is hundreds of writes */
-        int touches = (reg <= 0x0007 && reg + n > 0x0006) || (reg <= 0x007f && reg + n > 0x0070);
-        if (g_i2ctrace && touches && g_i2c_n < 400) {
+        int touches = g_i2ctrace > 1 || (reg <= 0x0007 && reg + n > 0x0006) || (reg <= 0x007f && reg + n > 0x0070);
+        if (g_i2ctrace && touches && g_i2c_n < (g_i2ctrace > 1 ? 3000 : 400)) {
             char hex[3 * 8 + 1] = {0};
             for (unsigned k = 0; k < n && k < 8; k++) snprintf(hex + 3 * k, 4, " %02x", m->buf[2 + k]);
             logf_("camfov: i2c %#x w %#06x [%u]%s", m->addr, reg, n, hex);
             g_i2c_n++;
         }
+        for (int e = 0; e < g_ni2cafter; e++)
+            if (g_i2cafter[e].trig >= reg && g_i2cafter[e].trig < reg + n) {
+                g_after_due = 1;
+                g_after_addr = m->addr;
+            }
         for (int e = 0; e < g_ni2cset; e++) {
             unsigned t = g_i2cset[e].reg;
             if (t < reg || t + 1 >= reg + n) continue;          /* both bytes in this write */
@@ -1368,7 +1377,7 @@ static void i2c_write_hook(void *arg) {
 }
 
 static int camfov_ioctl(int fd, unsigned long req, void *arg) {
-    if (g_on && arg && req == I2C_RDWR_REQ && (g_expo > 0 || g_again >= 0 || g_i2ctrace || g_ni2cset)) i2c_write_hook(arg);
+    if (g_on && arg && req == I2C_RDWR_REQ && (g_expo > 0 || g_again >= 0 || g_i2ctrace || g_ni2cset || g_ni2cafter)) i2c_write_hook(arg);
     int fmt = g_on && arg && (req == SUBDEV_FMT_REQ || req == VDEV_FMT_REQ);
     int rewrote = 0;
     if (fmt && g_vioctl && (g_geom->w != 1920 || g_geom->h != 814)) {
@@ -1387,6 +1396,17 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
         }
     }
     int rc = real_ioctl ? real_ioctl(fd, req, arg) : -1;
+    if (req == I2C_RDWR_REQ && g_after_due && real_ioctl) {
+        g_after_due = 0;
+        for (int e = 0; e < g_ni2cafter; e++) {
+            uint8_t b[3] = {(uint8_t)(g_i2cafter[e].reg >> 8), (uint8_t)g_i2cafter[e].reg, g_i2cafter[e].val};
+            struct i2c_msg_ m = {(uint16_t)g_after_addr, 0, 3, b};
+            struct i2c_rdwr_ d = {&m, 1};
+            int r = real_ioctl(fd, I2C_RDWR_REQ, &d);
+            logf_("camfov: i2c %#x after %#06x: wrote %#06x = %#04x -> %d", g_after_addr,
+                  g_i2cafter[e].trig, g_i2cafter[e].reg, g_i2cafter[e].val, r);
+        }
+    }
     if (fmt && (rewrote || req == VDEV_FMT_REQ) && g_fmt_logged < 16) {
         const uint32_t *a = arg;
         if (req == VDEV_FMT_REQ)
@@ -1561,6 +1581,16 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
             else if (!strcmp(k, "dumpafter")) g_dumpskip = atoi(v);
             else if (!strcmp(k, "dumpcount")) g_dumpcount = atoi(v) > 0 ? atoi(v) : 1;
             else if (!strcmp(k, "expo")) g_expo = atoi(v);
+            else if (!strcmp(k, "i2cafter")) {
+                for (char *t = v; t && *t && g_ni2cafter < 8;) {
+                    unsigned tr, r, x;
+                    if (sscanf(t, "%x:%x:%x", &tr, &r, &x) == 3) {
+                        g_i2cafter[g_ni2cafter].trig = (uint16_t)tr; g_i2cafter[g_ni2cafter].reg = (uint16_t)r;
+                        g_i2cafter[g_ni2cafter].val = (uint8_t)x; g_ni2cafter++;
+                    }
+                    t = strchr(t, ','); if (t) t++;
+                }
+            }
             else if (!strcmp(k, "i2cset")) {
                 for (char *t = v; t && *t && g_ni2cset < 8;) {
                     unsigned r, a, b;
@@ -1572,7 +1602,7 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
                 }
             }
             else if (!strcmp(k, "again")) g_again = atoi(v) > 255 ? 255 : atoi(v);
-            else if (!strcmp(k, "i2ctrace")) g_i2ctrace = strcmp(v, "0") != 0;
+            else if (!strcmp(k, "i2ctrace")) g_i2ctrace = atoi(v);
         }
         line = nl ? nl + 1 : NULL;
     }
