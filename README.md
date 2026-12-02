@@ -1,96 +1,71 @@
-# camfov — wide front view
+# realview_wide — a wider Real View
 
-Real View shows the centre **1420 × 799** of a **1920 × 814** frame from each front camera: about
-39° horizontally, and the 1920 sensor window is itself the narrow part. The sensors are 5 MP parts
-(2592 × 1944): the firmware simply programs a small window and the receiver is told to expect it.
+Stock Real View shows the centre 1420 × 799 of a 1920 × 814 sensor window: about 39° × 22°.
+The front cameras are 5 MP parts (2592 × 1944); the firmware just programs a small window.
+This mod has one setting, **Real View**:
 
-This mod takes the camera service over and starts it with the sensor in its **full-width 16:9
-window** (2592 × 1444, about 64° horizontally at the stock pixel rate, ~30 fps), or — better for
-a 720p live view — the **2×2-binned 1296 × 722** mode, which downscales in the sensor.
+| mode | what you see | field of view | size on the display |
+|---|---|---|---|
+| `stock` | DJI's view | ~39° × 22° | full |
+| `wide` | the sensor's full-width readout, minus the strip at the left edge the ISP crops away | ~54° × 43° | full (928 × 720 of the 1280 × 720 frame) |
+| `full` | the whole full-width readout | ~65° × 43° | smaller (852 × 542) |
 
-Experimental. The stock camera comes back when the mod stops; nothing is written to disk.
+The angles are measured against the raw sensor frames (±2°). The picture is centred in both
+wide modes and has no flickering edge. The vertical field stops at 43° because the camera
+pipeline accepts only 814 lines per frame: 1628 of the sensor's 1944 rows with 2× binning.
+
+Experimental. **Needs a session with SELinux permissive** (`tg start --permissive`, or the
+app's *Leave SELinux permissive*): the mod loads code into two DJI processes with `ptrace`, and
+the goggles' policy gives our domain no `ptrace`. Under enforcing the setting is logged and
+Real View stays stock.
 
 ## How it works
 
-`dji_camera3` fixes the frame geometry in **data**, not in code: a 0x50-byte sensor mode
-struct in `librcam.so` (pixel clock, llp/fll, readout mode), a 0xb0-byte output-info entry in
-`libsensor_hi556.so` (the width/height the MIPI receiver *and* librcam's readout info read),
-the sensor's own register table, and the ISP stream configs. Round 1–3 patched the code that
-reads those tables and changed the sensor registers behind them, so the sensor was wide while
-the framework and the VI still described 1920 × 814.
-
-This mod makes the whole set agree instead. It takes the camera service over and starts it
-with a preload that, before the first probe/stream:
-
 ```
-More → Wide front view
-  └─ camfov (bin/camfov, the supervisor)
-       ├─ setprop ctl.stop dji_camera3          (what DJI's own power scripts do)
-       ├─ wait until the stock process is gone  (it holds the sensor)
-       └─ exec /system/bin/dji_camera3 -d cs -m coroutine -g -p …
-            LD_PRELOAD=camfov.so:libdcam_hook.so
-              └─ data patches (all byte-gated, nothing written to disk)
-                   ├─ librcam.so: llp/fll in the two 0x50-byte mode structs
-                   ├─ libsensor_hi556.so: the output-info width/height pairs
-                   ├─ libsensor_hi556.so: the sensor mode register words
-                   └─ stream_group/*_hi556.conf served from a memfd
+setting changes / UI starts      rvw.c (in dji_glasses) starts bin/realview_wide
+bin/realview_wide (main.c)
+  ├─ dji_camera3: restart it, inject realview_wide.so ~600 ms after it starts,
+  │    camfov_arm(camera.conf)       camera.c: sensor mode + tables, before the sensor probe
+  ├─ dji_media_server: inject realview_wide.so once,
+  │    rvw_display_arm(display.conf) display.c: crop the Real View plane in hardware
+  └─ stays: re-applies when DJI restarts either process, stock again when the
+     setting says so, on SIGTERM, or when the UI runs without the mod
 ```
 
-| layer | owner | what camfov changes |
-|---|---|---|
-| frame timing | `librcam.so` 0x50-byte mode structs (+0x48 pclk, +0x4c llp, +0x4e fll) | llp 2816 / fll 2068 (~30 fps); pclk stays 174200 kHz |
-| width/height the VI is told | `libsensor_hi556.so` `readout_output_info_table` (+0x6c/+0x6e, +0x74/+0x76) | 2592 × 1444, or 1296 × 722 |
-| what the sensor reads | `libsensor_hi556.so` mode table (32-bit named register list) | the wide or 2×2-binned window and output size |
-| ISP buffers | `stream_group/*_hi556.conf` `res`/`fps` | the same geometry and 29.97 fps for the RAW streams |
-| ISP port metadata | `libdcam_cam_info_e3t_zv902.so` liveview port structs | every populated port descriptor |
+- **The sensor (camera.c).** The camera service fixes the MIPI receiver geometry inside
+  `sensor_hi556_probe`, about a second after it starts, so the camera is restarted and the
+  library injected within that second. It rewrites the sensor mode's register list to the
+  2×2-binned full-width readout (1296 × 814 of a 2592 × 1628 window) and the frame length to
+  match; the 1296 real columns arrive padded into the stock 1920 × 814 frame. Every patch checks
+  the bytes it replaces first; the program refuses any build other than 10.00.67.17.
+- **Why a display crop (display.c).** The ISP expects 1920 pixels per line and fills the rest of
+  each 1296-pixel line from its own line memory, which changes from frame to frame: a flickering
+  band on the right. The display layer can crop a plane in hardware
+  (`duss_hal_display_plane_crop_set`) and shows the crop pixel for pixel, centred. Cropping to
+  the real image hides the padding and centres the picture. The plane cannot scale (the kernel
+  refuses), which is why `full` is smaller.
+- **`full`** additionally makes the liveview output 1280 × 542 (the frame's own aspect, with the
+  matching stream configs and port records): the ISP then keeps the whole frame instead of its
+  crop starting at x ≈ 236, and the real image is the left 852 × 542.
 
-Every patch checks the bytes it replaces first and the program refuses to start on a firmware
-other than the one it was written for. Anything unexpected leaves the camera stock.
-
-The display path is untouched: the ISP still produces the 1280 × 720 live view, now from the
-full-width frame, so the visible field grows instead of being the centre 1420 × 799 crop.
-
-### Two ways to get there
-
-- `2592x1444` — the full sensor width in 16:9. The ISP crops the wide frame to the liveview
-  aspect and scales it; ~64° horizontally, four times the pixel rate of the live view.
-- `1296x722` — the **earliest downscale**: the sensor's own 2×2 binning. Same field of view,
-  a quarter of the pixels over MIPI and through the ISP, and the ISP only scales 1296 × 722 to
-  1280 × 720. This is the better target for a 720p live view; it is newer and needs tuning.
-
-## Status (fw 10.00.67.17)
-
-Two paths, both memory-only:
-
-- **Liveview at the frame's own aspect (works).** Sensor untouched; the liveview output and its
-  port records go to 1280 × 542, so the ISP keeps the 1920-wide sensor window instead of a
-  1420 × 799 centre crop: about 48° instead of 39° horizontally, letterboxed. A bench camera
-  starts that stream and processes frames without the abort the earlier attempt hit.
-- **Full sensor width (blocked at the VI).** 2592 × 1444 and the 2×2-binned 1296 × 722 are
-  patched into the sensor tables, the receiver and the stream configs, and reach the receiver,
-  but the VI format request is built from the framework's own copy of the port geometry (1920 ×
-  814) before the camera library is called. 2592 × 1444 then fails as `REDUNDANT_LINE_ERR`;
-  binned 1296 × 722 is rejected by the VI with `EINVAL`.
-
-Separately, a camera started from the menu runs in `dji_services`, which may not ioctl
-`/dev/media0`; only the stock camera's `start_dji_camera` domain can, and only init may
-transition into it. Every run so far is therefore a permissive-window bench with no display:
-the geometry is measured in `cam.log`, not seen.
+Nothing is written outside the mod's run folder. A camera restart (the setting back to `stock`)
+or a power cycle undoes everything; nothing here touches a partition.
 
 ## What can go wrong
 
-- The camera process crashing is visible as **no Real View** until the supervisor restarts it; if it
-  dies three times in a row the supervisor gives up and starts the stock service again.
-- A wrong frame geometry shows up as `COMBO_RX_ERR` / `REDUNDANT_PIXEL_ERR` /
-  `REDUNDANT_LINE_ERR` in `cam.log` and then `FrameMonitor: frame count does not increase`.
-- If the wide frame is smaller or larger than the optics cover, the extra field is black or the
-  corners darken (the sensor is calibrated for the stock window only).
-- Nothing here survives a `tg uninstall`, and nothing here can brick anything: it is memory in one
-  process, which the stock camera replaces the next time it starts.
+- Changing the mode restarts the camera: Real View goes black; leave and re-enter it.
+- If the camera dies after the injection or the window is missed four times, the program puts
+  the stock camera back; three failures within two minutes end it. Its log is
+  `run/realview_wide/realview_wide.log` (the camera and display halves log there too).
+- If DJI restarts the camera (its power scripts do), the crop is switched off at once and the
+  mode re-applied to the new process.
 
 ## Files
 
 | file | what |
 |---|---|
-| `camfov.c` | the preloaded library: sensor-library, port-record and stream-config patches |
-| `supervisor.c` | the program: takes the camera service over, restarts it, hands it back |
+| `rvw.c` | preload in `dji_glasses`: starts the program at UI start and on a setting change |
+| `camera.c` | injected into `dji_camera3`: sensor tables, register list, port records, stream configs (plus diagnostic options for research) |
+| `display.c` | injected into `dji_media_server`: the Real View plane crop |
+| `main.c` | the program: modes, restarts, injection, watching |
+| `inject.c` | minimal aarch64 ptrace injector: remote `dlopen` + one call |

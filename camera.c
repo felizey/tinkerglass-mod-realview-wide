@@ -1,11 +1,12 @@
 /*
- * camfov — wider front-camera view, the preloaded half.
+ * realview_wide — the camera half: the wide sensor mode inside dji_camera3.
  *
  * The camera service fixes the MIPI receiver geometry once, inside
  * sensor_hi556_probe, about a second after it starts; nothing in the running
- * process can change it afterwards (no stream start calls it again). The only
- * place early enough is code the service loads before its init thread runs:
- * this library, preloaded by the mod's program (supervisor.c) with LD_PRELOAD.
+ * process can change it afterwards (no stream start calls it again). The mod's
+ * program therefore restarts the service and injects this library (inject.c)
+ * within its first second; camfov_arm() then patches what is mapped and a
+ * thread catches the rest as it loads.
  *
  * Three layers have to agree, and this library fixes two of them:
  *
@@ -24,8 +25,9 @@
  * Every patch is gated on the exact bytes it replaces. A different firmware (or
  * a different sensor library) leaves the camera untouched and stock.
  *
- * Every hook is a pass-through in any process that is not dji_camera3: this
- * library is also preloaded into dji_glasses, as every mod's preload library is.
+ * Nothing here runs by itself: this file is part of the mod's preload library
+ * (so it is also mapped into dji_glasses), but only camfov_arm() starts it, and
+ * only in dji_camera3.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -49,16 +51,6 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
-
-#include "tg.h"
-
-TG_MOD("camfov");
-
-/* The mod's program does the work; as a preload in dji_glasses there is nothing to do. */
-__attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
-    (void)host;
-    return 0;
-}
 
 /* ---- the firmware's own numbers ---------------------------------------- */
 
@@ -414,11 +406,7 @@ static int is_camera_process(void) {
     return b && !strcmp(b + 1, "dji_camera3");
 }
 
-/* Setup cannot live in the constructor alone: bionic runs the constructors of the
- * dependencies first, so a library that dlopen()s the sensor driver from its own
- * constructor does it before ours runs, and an armed flag set here would be too late
- * for that very load. Every hook therefore starts with ensure_init(), and if the
- * sensor library is already mapped it is patched right there. */
+/* Armed only by camfov_arm(); until then every hook is a pass-through. */
 static int g_ready;
 static int patch_sensor_lib(void);
 static int patch_librcam(void);
@@ -426,41 +414,6 @@ static void patch_if_loaded(void);
 static void patch_librcam_if_loaded(void);
 
 static void ensure_init(void) {
-    if (g_ready) return;
-    g_ready = 1;
-    /* The supervisor passes the geometry; without that env we were preloaded into
-     * dji_glasses by the loader, where this library has no business at all. */
-    const char *w = getenv("CAMFOV_W"), *h = getenv("CAMFOV_H");
-    if (!w || !h || !is_camera_process()) return;
-    unsigned gw = (unsigned)strtoul(w, NULL, 10), gh = (unsigned)strtoul(h, NULL, 10);
-    const char *name = getenv("CAMFOV_GEOM");
-    for (unsigned i = 0; i < sizeof GEOMETRIES / sizeof GEOMETRIES[0]; i++)
-        if (name && !strcmp(GEOMETRIES[i].name, name)) g_geom = &GEOMETRIES[i];
-    if (!g_geom)
-        for (unsigned i = 0; i < sizeof GEOMETRIES / sizeof GEOMETRIES[0]; i++)
-            if (GEOMETRIES[i].w == gw && GEOMETRIES[i].h == gh) g_geom = &GEOMETRIES[i];
-    if (!g_geom) return;
-    const char *res = getenv("CAMFOV_RES");
-    if (res && !strcmp(res, "0")) g_res = 0;
-    const char *timing = getenv("CAMFOV_TIMING");
-    if (timing && !strcmp(timing, "0")) g_timing = 0;
-    const char *ports = getenv("CAMFOV_PORTS");
-    if (ports && !strcmp(ports, "0")) g_ports = 0;
-    const char *fov = getenv("CAMFOV_FOV");
-    if (fov) g_fov = atoi(fov);
-    const char *lvh = getenv("CAMFOV_LVH");
-    if (lvh) g_lvh = atoi(lvh);
-    const char *log = getenv("CAMFOV_LOG");
-    if (log) snprintf(g_log_path, sizeof g_log_path, "%s", log);
-    g_on = 1;
-    logf_("camfov: %ux%u armed (pid %d, %s%s)", g_geom->w, g_geom->h, (int)getpid(),
-          g_res ? "" : "no configs, ", g_timing ? "struct timing" : "driver timing");
-    patch_librcam_if_loaded();
-    patch_if_loaded();
-}
-
-__attribute__((constructor)) static void camfov_start(void) {
-    ensure_init();
 }
 
 /* ---- memory patches ---------------------------------------------------- */
@@ -1182,53 +1135,6 @@ static int serve_config(const char *path) {
     return fd;
 }
 
-/* ---- interposed libc functions ----------------------------------------- */
-
-__attribute__((visibility("default"))) FILE *fopen(const char *path, const char *mode);
-__attribute__((visibility("default"))) FILE *fopen(const char *path, const char *mode) {
-    ensure_init();
-    static FILE *(*real)(const char *, const char *);
-    int fd = serve_config(path);
-    if (fd >= 0) {
-        FILE *f = fdopen(fd, mode);
-        if (f) return f;
-        close(fd);
-    }
-    if (!real) real = dlsym(RTLD_NEXT, "fopen");
-    return real ? real(path, mode) : NULL;
-}
-
-__attribute__((visibility("default"))) int openat(int dirfd, const char *path, int flags, ...);
-__attribute__((visibility("default"))) int openat(int dirfd, const char *path, int flags, ...) {
-    ensure_init();
-    static int (*real)(int, const char *, int, ...);
-    mode_t mode = 0;
-    if (flags & O_CREAT) {
-        va_list ap;
-        va_start(ap, flags);
-        mode = (mode_t)va_arg(ap, int);
-        va_end(ap);
-    }
-    if (dirfd == AT_FDCWD && (flags & O_ACCMODE) == O_RDONLY) {
-        int fd = serve_config(path);
-        if (fd >= 0) return fd;
-    }
-    if (!real) real = dlsym(RTLD_NEXT, "openat");
-    return real ? real(dirfd, path, flags, mode) : -1;
-}
-
-__attribute__((visibility("default"))) int open(const char *path, int flags, ...);
-__attribute__((visibility("default"))) int open(const char *path, int flags, ...) {
-    mode_t mode = 0;
-    if (flags & O_CREAT) {
-        va_list ap;
-        va_start(ap, flags);
-        mode = (mode_t)va_arg(ap, int);
-        va_end(ap);
-    }
-    return openat(AT_FDCWD, path, flags, (int)mode);
-}
-
 /* The real implementation, taken from libc's own handle: RTLD_NEXT is useless for a
  * library that was dlopen'ed into the process (it is not in the global scope), and
  * RTLD_DEFAULT can return our own hook when we were loaded with RTLD_GLOBAL. */
@@ -1641,63 +1547,13 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
     return rc;
 }
 
-/* bionic's fortify entry point: the camera libraries import this one. */
-__attribute__((visibility("default"))) int __open_2(const char *path, int flags) {
-    return camfov_open2(path, flags);
-}
+/* ---- arming ------------------------------------------------------------ */
 
-static void after_load(const char *name) {
-    if (!g_on || g_fail) return;
-    patch_librcam_if_loaded();
-    if (g_fail) return;
-    if (!name) { logf_("camfov: dlopen(NULL)"); return; }
-    if (strstr(name, "sensor") || strstr(name, "cam_info")) logf_("camfov: load %s", name);
-    size_t n = strlen(name);
-    if (!g_patched) {
-        size_t want = strlen(SENSOR_LIB);
-        if (n >= want && !strcmp(name + n - want, SENSOR_LIB)) {
-            g_patched = 1;
-            if (patch_sensor_lib() < 0) g_patched = 0;   /* let a later dlopen try again */
-            return;
-        }
-    }
-    if (!g_ports) return;
-    size_t want = strlen(CAMINFO_LIB);
-    if (n >= want && !strcmp(name + n - want, CAMINFO_LIB)) {
-        g_cinfo = 1;
-        patch_port_records(CAMINFO_LIB);
-    }
-}
-
-__attribute__((visibility("default"))) void *dlopen(const char *name, int flags);
-__attribute__((visibility("default"))) void *dlopen(const char *name, int flags) {
-    ensure_init();
-    static void *(*real)(const char *, int);
-    if (!real) real = dlsym(RTLD_NEXT, "dlopen");
-    void *h = real ? real(name, flags) : NULL;
-    if (h) after_load(name);
-    return h;
-}
-
-/* Same for the bionic-specific entry point (the caller may use either). */
-__attribute__((visibility("default"))) void *android_dlopen_ext(const char *name, int flags, const void *info);
-__attribute__((visibility("default"))) void *android_dlopen_ext(const char *name, int flags, const void *info) {
-    ensure_init();
-    static void *(*real)(const char *, int, const void *);
-    if (!real) real = dlsym(RTLD_NEXT, "android_dlopen_ext");
-    void *h = real ? real(name, flags, info) : NULL;
-    if (h) after_load(name);
-    return h;
-}
-
-/* ---- arming without LD_PRELOAD ---------------------------------------- */
-
-/* A process that is already running cannot be given CAMFOV_* through the environment.
- * The injector (tools/tginject in the research repo) dlopen()s this library into the
- * camera and then calls camfov_arm() with a config file path; the same code path as the
- * preload then runs, from whatever point the process has reached. Keys are the env
- * names without the prefix, one per line: geom, w, h, res, timing, ports, lvh, fov, log.
- * Anything not given keeps its default. */
+/* The injector (inject.c) dlopen()s this library into the running camera and calls
+ * camfov_arm() with a config file path. Keys, one `key = value` per line: geom, w, h,
+ * res, timing, ports, lvh, fov, log, wait, preload, the sensor register rewrites
+ * (i2cset, fll, padzero) and the diagnostics below. Anything not given keeps its
+ * default. The mod's program writes this file for each mode (main.c). */
 static void trim(char **b, char **e) {
     while (*b < *e && (**b == ' ' || **b == '\t')) (*b)++;
     while (*e > *b && ((*e)[-1] == ' ' || (*e)[-1] == '\t' || (*e)[-1] == '\r')) (*e)--;

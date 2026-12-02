@@ -1,34 +1,33 @@
 {
   "schema": 2,
-  "id": "camfov",
-  "name": "Wide front view",
-  "version": "0.3.0",
-  "summary": "Front cameras and Real View at the full sensor width instead of the centre 16:9 crop, or binned in the sensor for the earliest downscale.",
-  "description": "Real View is the centre 1420 x 799 of a 1920 x 814 frame: about 39 degrees horizontally. This mod takes the camera service over and patches the tables that carry the camera geometry in memory. Two paths: the liveview output at the sensor frame's own 2.36:1 aspect (1280 x 542, the full 1920-wide window, no sensor change) and the full sensor width (2592 x 1444, about 64 degrees, or 2x2-binned 1296 x 722). Start it from More; SIGTERM or leaving the mod puts the stock camera back.",
+  "id": "realview_wide",
+  "name": "Real View wide",
+  "version": "0.4.0",
+  "summary": "A wider Real View: the front cameras' full-width binned readout, cropped to the real image on the display.",
+  "description": "Stock Real View shows the centre 1420 x 799 of the sensor window: about 39 x 22 degrees. Wide switches the sensor to its 2x2-binned full-width readout and crops the display to the real image: about 54 x 43 degrees at full size, centred, no flicker. Full field also keeps the left edge the ISP otherwise crops away: about 65 x 43 degrees, shown smaller (the display cannot scale). The mod restarts the camera and loads its code into DJI's camera and media server, in memory only; stock comes back with the setting, when the mod stops, or with a power cycle. It needs a session with SELinux permissive (tg start --permissive or the app's Leave SELinux permissive): under enforcing, Real View stays stock.",
   "authors": [
     "Zuim"
   ],
   "license": "AGPL-3.0-or-later",
   "links": {
-    "source": "https://github.com/tinkerglass-org/tinkerglass/tree/main/mods/camfov"
+    "source": "https://github.com/tinkerglass-org/tinkerglass/tree/main/mods/realview_wide"
   },
   "firmware": [
     "01.00.1600"
-  ],
-  "requires": [
-    "core.menu"
   ],
   "experimental": true,
   "default": false,
   "capabilities": [
     "wider Real View",
-    "takes the camera service over while it runs",
-    "restores the stock camera on exit"
+    "restarts the camera service when the mode changes",
+    "needs a permissive SELinux session"
   ],
   "build": {
     "preload": {
       "src": [
-        "camfov.c"
+        "rvw.c",
+        "camera.c",
+        "display.c"
       ],
       "libs": [
         "dl"
@@ -38,79 +37,26 @@
       ]
     },
     "bins": {
-      "camfov": {
+      "realview_wide": {
         "src": [
-          "supervisor.c"
-        ],
-        "libs": [
-          "dl"
-        ],
-        "cflags": [
-          "-U_FORTIFY_SOURCE"
+          "main.c",
+          "inject.c"
         ]
       }
     }
   },
-  "menu": [
-    {
-      "label": "Wide front view",
-      "subtitle": "Real View at the full sensor width, or binned",
-      "run": "camfov",
-      "priority": 210
-    }
-  ],
   "config": {
-    "geometry": {
+    "mode": {
       "type": "enum",
-      "label": "Geometry",
+      "label": "Real View",
       "options": [
-        "2592x1444",
-        "1296x722",
         "stock",
-        "1920x814",
-        "1920x1080",
-        "1920x1080-nocrop",
-        "1920x1444"
+        "wide",
+        "full"
       ],
-      "default": "2592x1444",
-      "help": "2592x1444 is the full sensor width in 16:9 at ~30 fps; the ISP crops it to 1280 x 720 and the Real View gets ~64 degrees. 1296x722 is the same 16:9 field with the sensor's own 2x2 binning: the earliest possible downscale and a quarter of the MIPI/ISP data (experimental; the ISP only has to scale it to 1280 x 720). stock leaves everything alone. 1920x814/1920x1080/1920x1444 are the earlier diagnostics."
-    },
-    "serve_configs": {
-      "type": "bool",
-      "label": "Rewrite the ISP stream configs",
-      "default": true,
-      "help": "Serve /system/etc/stream_group/*_hi556.conf with the RAW streams at the wide geometry. Turn off to see what the sensor and the receiver alone do (the ISP then keeps its stock 1920 x 814 buffers)."
-    },
-    "patch_timing": {
-      "type": "bool",
-      "label": "Set the 30 fps frame timing",
-      "default": true,
-      "help": "Write llp 2816 / fll 2068 into librcam's 0x50-byte sensor mode struct. The sensor, the MIPI receiver and librcam's own frame-rate calculation all read that struct, so this is what makes the 30 fps timing agree everywhere. Off keeps the stock 59.94 fps timing, which a 1444-line readout cannot use."
-    },
-    "patch_port_info": {
-      "type": "bool",
-      "label": "Patch the liveview port descriptors",
-      "default": true,
-      "help": "Patch the port records the framework validates the stream against: 42 in librcam and 42 in the cam-info plugin, {valid,pad,width,height,pad} with the 1920 x 814 sensor size and the 1280 x 720 liveview size. The liveview ones are what rejected 1280 x 542 before (the camera aborted); they follow the liveview height setting."
-    },
-    "liveview_height": {
-      "label": "Liveview output height",
-      "default": 0,
-      "help": "Rewrite the liveview YUV output from 1280 x 720 to 1280 x this and the matching liveview port records. 542 is the sensor frame's own aspect: the ISP then keeps the full 1920-wide window instead of a 1420 x 799 centre crop (~48 instead of ~39 degrees horizontally), letterboxed. 0 leaves the liveview alone.",
-      "type": "int",
-      "min": 0,
-      "max": 2160,
-      "step": 2,
-      "unit": "px"
-    },
-    "fov_ctrl": {
-      "type": "int",
-      "label": "fov_ctrl",
-      "min": -1,
-      "max": 3,
-      "step": 1,
-      "default": -1,
-      "help": "Diagnostic: serve the camera's default property tree with this fov_ctrl value (00 stock). It was proven not to be what the service applies (the value comes from the user-settings store), and DJI's WIDE already is the 1420 x 799 crop. -1 leaves the file alone."
+      "default": "stock",
+      "live": true,
+      "help": "stock: DJI's view, ~39 x 22 degrees. wide: ~54 x 43 degrees, full size. full: the whole sensor width, ~65 x 43 degrees, smaller. Changing it restarts the camera (re-enter Real View afterwards). Needs SELinux permissive."
     }
   }
 }
