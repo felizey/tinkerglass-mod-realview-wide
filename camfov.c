@@ -283,6 +283,14 @@ static const struct geometry GEOMETRIES[] = {
 
 static int g_on;                       /* we run inside dji_camera3 and were asked to patch */
 static const struct geometry *g_geom;
+
+/* A padded geometry ("...-pad") changes only what the sensor sends and the MIPI receiver
+ * expects; the VI and the ISP keep the stock 1920 x 814 contract, so the stream-group `res`
+ * lines and the sensor port records must not follow the geometry. */
+static int geom_padded(void) {
+    size_t n = strlen(g_geom->name);
+    return n > 4 && !strcmp(g_geom->name + n - 4, "-pad");
+}
 static char g_log_path[256];
 static int g_patched;                  /* the sensor library is already taken care of */
 static int g_lumap;                    /* librcam's mode structs are already patched */
@@ -711,6 +719,7 @@ static void scan_segment(struct port_scan *s, uintptr_t start, size_t size) {
             uint16_t nw = k == PORT_REC_SENSOR ? (uint16_t)g_geom->w : 1280;
             uint16_t nh = k == PORT_REC_SENSOR ? (uint16_t)g_geom->h : (uint16_t)g_lvh;
             if (k == PORT_REC_LV && !g_lvh) break;          /* liveview height not requested */
+            if (k == PORT_REC_SENSOR && geom_padded()) break; /* the VI keeps 1920 x 814 */
             if (*w == nw && *h == nh) { s->done[k]++; break; }   /* already patched */
             if (k == PORT_REC_SENSOR ? (*w != 1920 || *h != 814) : (*w != 1280 || *h != 720)) break;
             s->seen[k]++;
@@ -1056,7 +1065,7 @@ static void rewrite_line(char *out, size_t *o, const char *line, size_t len, siz
     const char *p = line + lead;
     char buf[48];
     int n = -1;
-    if (body == sizeof RES_STOCK - 1 && !memcmp(p, RES_STOCK, sizeof RES_STOCK - 1))
+    if (!geom_padded() && body == sizeof RES_STOCK - 1 && !memcmp(p, RES_STOCK, sizeof RES_STOCK - 1))
         n = snprintf(buf, sizeof buf, "res = %u, %u", g_geom->w, g_geom->h);
     else if (lv && g_lvh && body == sizeof RES_LV - 1 && !memcmp(p, RES_LV, sizeof RES_LV - 1)) {
         n = snprintf(buf, sizeof buf, "res = 1280, %d", g_lvh);
