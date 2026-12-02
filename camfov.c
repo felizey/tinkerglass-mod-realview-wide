@@ -164,6 +164,11 @@ static const struct mode_word MODE_1296X722[] = {
     {0x0006, 0x3a8f8, 0x0474, 0x0814},   /* frame_length_lines: 30 fps */
     {0x0a12, 0x3a958, 0x0780, 0x0510},   /* x_output_size 1296 */
     {0x0a14, 0x3a988, 0x032e, 0x02d2},   /* y_output_size 722 */
+    /* Without these two the sensor bins only vertically: a 2x-binned 1444-line window
+     * but 1296 unbinned columns, i.e. the left half of the array (measured). The
+     * mainline binned modes differ from the full-resolution ones in exactly these bits. */
+    {0x0804, 0x3aa48, 0x8400, 0x8408},
+    {0x0a04, 0x3aa78, 0x014a, 0x016a},
     {0x090c, 0x3aaa8, 0x0e62, 0x09c0},
     {0x090e, 0x3aad8, 0x0133, 0x0010},
     {0x0914, 0x3abf8, 0xc10a, 0xc106},
@@ -284,6 +289,14 @@ static int g_vioctl;                   /* rewrite the VI format request to the s
 static char g_mmapdump[128];            /* write one dequeued VI buffer here (diagnostic) */
 static int g_iotrace, g_iotrace_n;      /* log the first ioctl requests (diagnostic) */
 static int g_dumpskip;                  /* dequeues to skip before writing the frame */
+static int g_dumpcount = 1, g_dumpn;    /* frames to write, frames written */
+static int g_expo;                      /* sensor coarse integration time in lines; 0 = AE's */
+static int g_again = -1;                /* sensor analog gain register (1 + v/16); -1 = AE's */
+static int g_i2ctrace;                  /* log the sensor's i2c writes (diagnostic) */
+/* Extra 16-bit sensor registers to change in flight: i2cset = reg:from:to,... A write is
+ * changed only when it carries exactly `from` (logged either way). */
+static struct { uint16_t reg, from, to; } g_i2cset[8];
+static int g_ni2cset;
 static int g_cinfo;                    /* the cam-info plugin's port records are patched */
 
 /* The camera's default property tree carries the still/video user settings, `fov_ctrl`
@@ -920,7 +933,7 @@ static int hook_all_cb(struct dl_phdr_info *info, size_t size, void *data) {
 
 static int g_io_hooked;
 static void hook_vdev_format(void) {
-    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace)) return;
+    if (!g_on || g_io_hooked || (!g_vioctl && !g_mmapdump[0] && !g_iotrace && !g_expo && g_again < 0 && !g_i2ctrace && !g_ni2cset)) return;
     struct { const char *sym; void *hook; int n; } w = {"ioctl", (void *)&camfov_ioctl, 0};
     dl_iterate_phdr(hook_all_cb, &w);
     struct { const char *sym; void *hook; int n; } m = {"mmap", (void *)&camfov_mmap, 0};
@@ -974,7 +987,7 @@ static void *arm_watch(void *arg) {
         patch_caminfo_if_loaded();
         hook_stream_configs();
         hook_vdev_format();
-        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace) || g_io_hooked;
+        int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_i2ctrace || g_ni2cset) || g_io_hooked;
         if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) && io_done &&
                        (!g_res || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0])))
             break;
@@ -1259,11 +1272,15 @@ static const void *frame_addr(uint32_t m_off, uint32_t m_fd, uint32_t bytesused,
     return NULL;
 }
 
-static void dump_frame(const void *src, size_t len) {
-    int fd = (int)syscall(__NR_openat, AT_FDCWD, g_mmapdump,
+/* Frame n goes to <mmapdump> for n = 0, <mmapdump>.<n> after that. */
+static void dump_frame(const void *src, size_t len, int n) {
+    char path[sizeof g_mmapdump + 8];
+    if (n) snprintf(path, sizeof path, "%s.%d", g_mmapdump, n);
+    else snprintf(path, sizeof path, "%s", g_mmapdump);
+    int fd = (int)syscall(__NR_openat, AT_FDCWD, path,
                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
-        logf_("camfov: cannot create %s: %s", g_mmapdump, strerror(errno));
+        logf_("camfov: cannot create %s: %s", path, strerror(errno));
         return;
     }
     size_t done = 0;
@@ -1273,26 +1290,113 @@ static void dump_frame(const void *src, size_t len) {
         done += (size_t)w;
     }
     close(fd);
-    logf_("camfov: wrote %zu bytes to %s", done, g_mmapdump);
+    logf_("camfov: wrote %zu bytes to %s", done, path);
 }
 
-/* The VI format request: ioctl(0xC0585605) with width at +0x08, height at +0x0c and the
- * fourcc at +0x10 in an 88-byte struct. Rewriting it makes the driver take the wide
- * frame instead of the stock 1920x814; it is the last userspace side of the geometry,
- * so it is only meaningful together with a sensor and buffers of the same size. */
-#define VDEV_FMT_REQ 0xC0585605ul
+/* Two format requests carry the frame geometry, both with width at +0x08 and height at
+ * +0x0c:
+ *   - 0xC0585605 = VIDIOC_SUBDEV_S_FMT (88-byte v4l2_subdev_format): every pad of the
+ *     media graph, sensor -> receiver -> VI -> ISP, including the 1280x720 ISP outputs;
+ *   - 0xC1585605 = the video node's S_FMT, a 0x158-byte DJI variant of v4l2_format that
+ *     libduml_hal_cam's vdev_format() builds (type +0x00, fourcc +0x10, plane 0
+ *     sizeimage/bytesperline +0x20/+0x24). This is the one that must agree with the pads:
+ *     a vdev still at 1920x814 behind pads at the new size fails with EINVAL.
+ * Only requests that are exactly the stock sensor geometry are rewritten; the liveview
+ * and every other size keep theirs. bytesperline/sizeimage stay as the stock frame's,
+ * which is at least as large as the new one (the buffers are the stock ones). */
+#define SUBDEV_FMT_REQ 0xC0585605ul
+#define VDEV_FMT_REQ   0xC1585605ul
+static int g_fmt_logged;
+
+/*
+ * The sensor's exposure, for a capture that cannot wait for AE.
+ *
+ * The ISP cannot process a frame whose geometry differs from its own pipeline config, so
+ * in a non-stock mode the camera dies a few frames after stream-on - before auto exposure
+ * has seen a single statistic. The only frames that come out are exposed with AE's
+ * initial guess (1/440 s, gain 1x): black indoors. libsensor_phy's
+ * sensor_osif_i2c_write() reaches the sensor through ioctl(I2C_RDWR) on the i2c-dev
+ * node, so the coarse integration time (HI556 0x0074 high byte, 0x0075 low byte, in
+ * lines) can be raised in the very write that sets it. i2ctrace logs those writes.
+ */
+#define I2C_RDWR_REQ 0x0707ul
+static int g_i2c_n;
+
+struct i2c_msg_ { uint16_t addr, flags, len; uint8_t *buf; };
+struct i2c_rdwr_ { struct i2c_msg_ *msgs; uint32_t nmsgs; };
+
+static void i2c_write_hook(void *arg) {
+    const struct i2c_rdwr_ *d = arg;
+    if (!d->msgs || d->nmsgs > 8) return;
+    for (uint32_t i = 0; i < d->nmsgs; i++) {
+        struct i2c_msg_ *m = &d->msgs[i];
+        if ((m->flags & 1u) || m->len < 3 || !m->buf) continue;        /* reads, short writes */
+        unsigned reg = (unsigned)m->buf[0] << 8 | m->buf[1], n = m->len - 2u;
+        /* frame length (0x0006/7) and the exposure/gain block (0x0070-0x007f) only: the
+         * sensor's init table is hundreds of writes */
+        int touches = (reg <= 0x0007 && reg + n > 0x0006) || (reg <= 0x007f && reg + n > 0x0070);
+        if (g_i2ctrace && touches && g_i2c_n < 400) {
+            char hex[3 * 8 + 1] = {0};
+            for (unsigned k = 0; k < n && k < 8; k++) snprintf(hex + 3 * k, 4, " %02x", m->buf[2 + k]);
+            logf_("camfov: i2c %#x w %#06x [%u]%s", m->addr, reg, n, hex);
+            g_i2c_n++;
+        }
+        for (int e = 0; e < g_ni2cset; e++) {
+            unsigned t = g_i2cset[e].reg;
+            if (t < reg || t + 1 >= reg + n) continue;          /* both bytes in this write */
+            uint8_t *b = &m->buf[2 + (t - reg)];
+            unsigned cur = (unsigned)b[0] << 8 | b[1];
+            if (cur == g_i2cset[e].from) { b[0] = (uint8_t)(g_i2cset[e].to >> 8); b[1] = (uint8_t)g_i2cset[e].to; }
+            logf_("camfov: i2c %#x reg %#06x = %#06x%s", m->addr, t, cur,
+                  cur == g_i2cset[e].from ? " -> rewritten" : " (unexpected, left alone)");
+        }
+        if (g_expo > 0 || g_again >= 0) {
+            int changed = 0;
+            for (unsigned k = 0; k < n; k++) {
+                unsigned r = reg + k;
+                if (r == 0x0077 && g_again >= 0) { m->buf[2 + k] = (uint8_t)g_again; changed = 1; }
+                if (g_expo <= 0) continue;
+                if (r == 0x0074) { m->buf[2 + k] = (uint8_t)(g_expo >> 8); changed = 1; }
+                if (r == 0x0075) { m->buf[2 + k] = (uint8_t)g_expo; changed = 1; }
+            }
+            if (changed && g_i2c_n < 400) {
+                logf_("camfov: i2c %#x exposure -> %d lines, gain reg -> %d", m->addr, g_expo, g_again);
+                g_i2c_n++;
+            }
+        }
+    }
+}
 
 static int camfov_ioctl(int fd, unsigned long req, void *arg) {
-    if (g_on && g_vioctl && req == VDEV_FMT_REQ && arg) {
+    if (g_on && arg && req == I2C_RDWR_REQ && (g_expo > 0 || g_again >= 0 || g_i2ctrace || g_ni2cset)) i2c_write_hook(arg);
+    int fmt = g_on && arg && (req == SUBDEV_FMT_REQ || req == VDEV_FMT_REQ);
+    int rewrote = 0;
+    if (fmt && g_vioctl && (g_geom->w != 1920 || g_geom->h != 814)) {
         uint32_t *w = (uint32_t *)((uint8_t *)arg + 0x08);
         uint32_t *h = (uint32_t *)((uint8_t *)arg + 0x0c);
-        if (*w != g_geom->w || *h != g_geom->h) {
-            logf_("camfov: vdev_format %ux%u -> %ux%u", *w, *h, g_geom->w, g_geom->h);
+        /* For the subdev pads, only the Bayer ones (media-bus codes 0x3000-0x3fff: the
+         * sensor -> receiver -> VI chain). The ISP's own pads (YUV codes 0x1019, 0x2004)
+         * keep 1920x814: the frog pipeline config behind them is not rewritten, and an
+         * ISP whose pads disagree with it fails FROG_IOC_DEQUEUE and aborts the camera. */
+        uint32_t code = ((const uint32_t *)arg)[4];
+        int bayer = req == VDEV_FMT_REQ || (code & 0xf000u) == 0x3000u;
+        if (*w == 1920 && *h == 814 && bayer) {
             *w = g_geom->w;
             *h = g_geom->h;
+            rewrote = 1;
         }
     }
     int rc = real_ioctl ? real_ioctl(fd, req, arg) : -1;
+    if (fmt && (rewrote || req == VDEV_FMT_REQ) && g_fmt_logged < 16) {
+        const uint32_t *a = arg;
+        if (req == VDEV_FMT_REQ)
+            logf_("camfov: vdev S_FMT fd %d type %u %ux%u fourcc %#x plane0 size %u bpl %u%s -> %d",
+                  fd, a[0], a[2], a[3], a[4], a[8], a[9], rewrote ? " (rewritten)" : "", rc);
+        else
+            logf_("camfov: subdev S_FMT fd %d which %u pad %u %ux%u code %#x (rewritten) -> %d",
+                  fd, a[0], a[1], a[2], a[3], a[4], rc);
+        g_fmt_logged++;
+    }
     if (g_on && g_iotrace && g_iotrace_n < 80) {
         logf_("camfov: ioctl fd %d req %#lx -> %d", fd, req, rc);
         g_iotrace_n++;
@@ -1344,8 +1448,8 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
                 if (g_dumpskip > 0) {
                     g_dumpskip--;
                 } else {
-                    g_dumped = 1;
-                    dump_frame(src, len);
+                    dump_frame(src, len, g_dumpn);
+                    if (++g_dumpn >= g_dumpcount) g_dumped = 1;
                 }
             }
             if (own && own != MAP_FAILED) munmap(own, ownlen);
@@ -1455,6 +1559,20 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
             else if (!strcmp(k, "mmapdump")) snprintf(g_mmapdump, sizeof g_mmapdump, "%s", v);
             else if (!strcmp(k, "iotrace")) g_iotrace = strcmp(v, "0") != 0;
             else if (!strcmp(k, "dumpafter")) g_dumpskip = atoi(v);
+            else if (!strcmp(k, "dumpcount")) g_dumpcount = atoi(v) > 0 ? atoi(v) : 1;
+            else if (!strcmp(k, "expo")) g_expo = atoi(v);
+            else if (!strcmp(k, "i2cset")) {
+                for (char *t = v; t && *t && g_ni2cset < 8;) {
+                    unsigned r, a, b;
+                    if (sscanf(t, "%x:%x:%x", &r, &a, &b) == 3) {
+                        g_i2cset[g_ni2cset].reg = (uint16_t)r; g_i2cset[g_ni2cset].from = (uint16_t)a;
+                        g_i2cset[g_ni2cset].to = (uint16_t)b; g_ni2cset++;
+                    }
+                    t = strchr(t, ','); if (t) t++;
+                }
+            }
+            else if (!strcmp(k, "again")) g_again = atoi(v) > 255 ? 255 : atoi(v);
+            else if (!strcmp(k, "i2ctrace")) g_i2ctrace = strcmp(v, "0") != 0;
         }
         line = nl ? nl + 1 : NULL;
     }
