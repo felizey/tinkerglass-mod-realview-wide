@@ -2,6 +2,7 @@
  * realview_wide — the mod's program: puts Real View into the chosen mode and keeps it there.
  *
  * Modes (setting `mode`):
+ *   off    stock, and the preload (rvw.c) ignores the double tap that opens Real View.
  *   stock  DJI's Real View: the centre 1420 x 799 of the stock sensor window, ~39 x 22 deg.
  *   wide   the sensor's 2x2-binned full-width readout; the ISP keeps its usual crop and
  *          the display shows the real part of it: 928 x 720, ~54 x 43 deg, full size.
@@ -68,6 +69,7 @@ static const struct mode {
     const char *crop;        /* display crop */
 } MODES[] = {
     {"stock", NULL, "off"},
+    {"off", NULL, "off"},    /* stock camera; the preload ignores the double tap */
     /* the ISP's own crop: the real image ends just before x = 944 of the 1280 x 720 output */
     {"wide", SENSOR_WIDE "res = 0\nports = 0\nlvh = 0\n", "0,0,928,720"},
     /* liveview 1280 x 542 (letterbox): the ISP scales the whole 1920 x 814 frame, the real

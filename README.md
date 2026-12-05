@@ -6,6 +6,7 @@ This mod has one setting, **Real View**:
 
 | mode | what you see | field of view | size on the display |
 |---|---|---|---|
+| `off` | nothing: the double tap no longer opens Real View (it still closes it) | — | — |
 | `stock` | DJI's view | ~39° × 22° | full |
 | `wide` | the sensor's full-width readout, minus the strip at the left edge the ISP crops away | ~54° × 43° | full (928 × 720 of the 1280 × 720 frame) |
 | `full` | the whole full-width readout | ~65° × 43° | smaller (852 × 542) |
@@ -14,10 +15,10 @@ The angles are measured against the raw sensor frames (±2°). The picture is ce
 wide modes and has no flickering edge. The vertical field stops at 43° because the camera
 pipeline accepts only 814 lines per frame: 1628 of the sensor's 1944 rows with 2× binning.
 
-Experimental. **Needs a session with SELinux permissive** (`tg start --permissive`, or the
+Experimental. **`wide` and `full` need a session with SELinux permissive** (`tg start --permissive`, or the
 app's *Leave SELinux permissive*): the mod loads code into two DJI processes with `ptrace`, and
 the goggles' policy gives our domain no `ptrace`. Under enforcing the setting is logged and
-Real View stays stock.
+Real View stays stock. `off` and `stock` work under enforcing.
 
 ## How it works
 
@@ -50,6 +51,11 @@ bin/realview_wide (main.c)
 - **`full`** additionally makes the liveview output 1280 × 542 (the frame's own aspect, with the
   matching stream configs and port records): the ISP then keeps the whole frame instead of its
   crop starting at x ≈ 236, and the real image is the left 852 × 542.
+- **`off` (rvw.c).** The double tap reaches `UserInputManager::handleUserInput`
+  (`libapp_util.so`), which calls `VstManager::triggerNormalVstToggleRequest` or
+  `VirtualLvManager::triggerVirtualToggleRequestByIMU` through the library's GOT. The preload
+  points both slots at a filter that drops the call while the mode is `off` and Real View is
+  closed. This runs inside `dji_glasses` only: no ptrace, no camera restart.
 
 Nothing is written outside the mod's run folder. A camera restart (the setting back to `stock`)
 or a power cycle undoes everything; nothing here touches a partition.
@@ -68,7 +74,7 @@ or a power cycle undoes everything; nothing here touches a partition.
 
 | file | what |
 |---|---|
-| `rvw.c` | preload in `dji_glasses`: starts the program at UI start and on a setting change |
+| `rvw.c` | preload in `dji_glasses`: starts the program at UI start and on a setting change; the double-tap filter |
 | `camera.c` | injected into `dji_camera3`: sensor tables, register list, port records, stream configs (plus diagnostic options for research) |
 | `display.c` | injected into `dji_media_server`: the Real View plane crop and its position |
 | `main.c` | the program: modes, restarts, injection, watching |
