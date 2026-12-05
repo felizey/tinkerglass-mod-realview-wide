@@ -58,7 +58,8 @@ or a power cycle undoes everything; nothing here touches a partition.
 
 - Changing the mode restarts the camera: Real View goes black; leave and re-enter it.
 - If the camera dies after the injection or the window is missed four times, the program puts
-  the stock camera back; three failures within two minutes end it. Its log is
+  the stock camera back; three failures within two minutes end it. A camera that ends within a
+  minute of getting the mode, twice in two minutes, also ends it (stock). Its log is
   `run/realview_wide/realview_wide.log` (the camera and display halves log there too).
 - If DJI restarts the camera (its power scripts do), the crop is switched off at once and the
   mode re-applied to the new process.

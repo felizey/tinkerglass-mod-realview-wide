@@ -79,6 +79,7 @@ static char g_run[256], g_cfg[256], g_lib[300], g_log[300], g_cam_conf[300], g_d
 static const struct mode *g_mode;
 static volatile sig_atomic_t g_term, g_handover;
 static pid_t g_cam, g_media;          /* the processes that carry our library */
+static long g_cam_armed;              /* when g_cam got the mode (ms) */
 
 static void logf_(const char *fmt, ...) {
     char line[600];
@@ -148,13 +149,19 @@ static int permissive(void) {
     return n > 0 && b[0] == '0';
 }
 
-static int has_lib(pid_t pid) { return pid > 0 && inject_maps_has(pid, LIB_NAME) == 1; }
+/* This build's library (a RAM try or an update is another path: it has to go in again). */
+static int has_lib(pid_t pid) { return pid > 0 && inject_maps_has(pid, g_lib) == 1; }
+/* Any build's: the UI carries the mod. */
+static int has_any_lib(pid_t pid) { return pid > 0 && inject_maps_has(pid, LIB_NAME) == 1; }
 
 /* ---- the display crop -------------------------------------------------------------------- */
 
 static int arm_display(void) {
     pid_t p = inject_find(MEDIA);
-    if (!p) return -1;
+    if (!p) {
+        logf_("display: no %s running", MEDIA);
+        return -1;
+    }
     if (!has_lib(p)) {
         char err[200];
         long r = -1;
@@ -197,6 +204,7 @@ static int arm_camera(pid_t pid, long seen) {
     }
     logf_("camera: %s mode in %d", g_mode->name, (int)pid);
     g_cam = pid;
+    g_cam_armed = now_ms();
     return 0;
 }
 
@@ -246,7 +254,7 @@ static int apply_camera(void) {
 static void back_to_stock(const char *why) {
     logf_("back to stock: %s", why);
     set_crop("off");
-    if (has_lib(inject_find(CAMERA))) restart_camera();
+    if (has_any_lib(inject_find(CAMERA))) restart_camera();
     g_cam = 0;
 }
 
@@ -296,7 +304,7 @@ static int take_lock(void) {
 /* The mod's library is in the UI while the mod is part of the running session. */
 static int ui_has_mod(void) {
     pid_t p = inject_find(UI);
-    return p ? has_lib(p) : 0;
+    return p ? has_any_lib(p) : 0;
 }
 
 int main(int argc, char **argv) {
@@ -391,8 +399,8 @@ int main(int argc, char **argv) {
     arm_display();
     set_crop(g_mode->crop);
 
-    int failures = 0;
-    long fail_t0 = 0, ui_missing = 0;
+    int failures = 0, crashes = 0;
+    long fail_t0 = 0, ui_missing = 0, crash_t0 = 0;
     pid_t written = -1;
     while (!stopping()) {
         if (g_cam != written) {                         /* for the next instance (handover) */
@@ -408,6 +416,20 @@ int main(int argc, char **argv) {
         pid_t p = inject_find(CAMERA);
         if (p != g_cam) {
             set_crop("off");
+            /* A camera that dies soon after getting the mode is the mode's fault: twice in two
+             * minutes and it stays stock (every crash also costs a core dump in /blackbox). */
+            if (g_cam && now_ms() - g_cam_armed < 60000) {
+                if (!crash_t0 || now_ms() - crash_t0 > 120000) {
+                    crash_t0 = now_ms();
+                    crashes = 0;
+                }
+                logf_("camera: %d ended %ld s after getting the mode", (int)g_cam, (now_ms() - g_cam_armed) / 1000);
+                if (++crashes >= 2) {
+                    g_cam = 0;
+                    back_to_stock("the camera does not survive this mode");
+                    break;
+                }
+            }
             g_cam = 0;
             if (!p) continue;                           /* off for now: wait for it */
             logf_("camera: restarted by the firmware (%d)", (int)p);
