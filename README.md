@@ -41,9 +41,12 @@ bin/realview_wide (main.c)
 - **Why a display crop (display.c).** The ISP expects 1920 pixels per line and fills the rest of
   each 1296-pixel line from its own line memory, which changes from frame to frame: a flickering
   band on the right. The display layer can crop a plane in hardware
-  (`duss_hal_display_plane_crop_set`) and shows the crop pixel for pixel, centred. Cropping to
-  the real image hides the padding and centres the picture. The plane cannot scale (the kernel
-  refuses), which is why `full` is smaller.
+  (`duss_hal_display_plane_crop_set`) and shows the crop pixel for pixel. Cropping to the real
+  image hides the padding. The plane cannot scale (the kernel refuses), which is why `full` is
+  smaller.
+- **Centring (display.c).** The sink places each frame by its full size
+  (`duss_hal_display_plane_blending_set`), so a crop would sit at the frame's left edge. The
+  sink's blending call is hooked too and its x/y moved by half of what the crop takes away.
 - **`full`** additionally makes the liveview output 1280 × 542 (the frame's own aspect, with the
   matching stream configs and port records): the ISP then keeps the whole frame instead of its
   crop starting at x ≈ 236, and the real image is the left 852 × 542.
@@ -66,6 +69,6 @@ or a power cycle undoes everything; nothing here touches a partition.
 |---|---|
 | `rvw.c` | preload in `dji_glasses`: starts the program at UI start and on a setting change |
 | `camera.c` | injected into `dji_camera3`: sensor tables, register list, port records, stream configs (plus diagnostic options for research) |
-| `display.c` | injected into `dji_media_server`: the Real View plane crop |
+| `display.c` | injected into `dji_media_server`: the Real View plane crop and its position |
 | `main.c` | the program: modes, restarts, injection, watching |
 | `inject.c` | minimal aarch64 ptrace injector: remote `dlopen` + one call |

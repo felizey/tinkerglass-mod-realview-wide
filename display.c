@@ -5,12 +5,12 @@
  * OMX.dji.iv_renderer.yuv.liveview), which hands every frame to
  * duss_hal_display_push_frame(handle, plane, frame). The display layer can crop
  * a plane in hardware - duss_hal_display_plane_crop_set(handle, plane,
- * &{u8 en; u32 x, y, w, h}) - and shows the crop pixel for pixel, centred
+ * &{u8 en; u32 x, y, w, h}) - and shows the crop pixel for pixel
  * (it cannot scale: the kernel answers "scale is not supported").
  *
  * The wide sensor modes deliver a frame whose right part is padding the ISP
  * fills from its own line memory, which flickers. Cropping the plane to the
- * real image hides the padding and centres the picture. This file GOT-hooks
+ * real image hides the padding. This file GOT-hooks
  * push_frame in the sink, learns (handle, plane) of each eye from the frames
  * and applies the crop from a file the program writes:
  *
@@ -20,6 +20,13 @@
  *
  * Reopening Real View resets the plane's crop, so it is applied again whenever a
  * plane's frames resume after a pause, and whenever the file changes.
+ *
+ * Position: the sink centres each frame by its full size
+ * (DisplaySink::UpdateLcdcBlendingParam: x = (out_w - frame_w) / 2, same for y,
+ * sent with duss_hal_display_plane_blending_set). A crop shows less than the frame,
+ * so the picture would sit at the frame's left edge. The sink's blending call is
+ * hooked too: its struct is kept per plane and passed on with x/y moved by half of
+ * what the crop takes away, and sent again whenever the crop changes.
  *
  * Nothing here runs by itself: only rvw_display_arm() starts it, called by the
  * injector in dji_media_server.
@@ -46,6 +53,14 @@
 
 #define SINK_LIB "libOmxLiveDispSink.so"
 #define PUSH_SYM "duss_hal_display_push_frame"
+#define BLEND_SYM "duss_hal_display_plane_blending_set"
+
+/* the sink's blending struct (this+0x25c): en +1, alpha +4, alg +8, order +9, x +0x10, y +0x14 */
+struct blend_arg {
+    uint8_t b[0x10];
+    int32_t x, y;
+    uint8_t tail[8];
+};
 
 struct crop_arg {
     uint8_t en, pad[3];
@@ -54,13 +69,23 @@ struct crop_arg {
 
 typedef int (*push_fn)(void *h, uint8_t plane, void *frame);
 typedef int (*crop_fn)(void *h, uint8_t plane, struct crop_arg *c);
+typedef int (*blend_fn)(void *h, uint8_t plane, struct blend_arg *b);
 
 static push_fn real_push;
 static crop_fn real_crop;
+static blend_fn real_blend;
 static char g_conf[256], g_log[256];
 static struct crop_arg g_want;          /* what the file asks for */
 static int g_gen;                       /* bumped when it changes */
-static struct { void *h; uint8_t plane; int gen; long long last_ms; } g_planes[4];
+static struct {
+    void *h;
+    uint8_t plane;
+    int gen;
+    long long last_ms;
+    uint32_t fw, fh;              /* the frame size, from the frames */
+    int have_blend;
+    struct blend_arg blend;       /* the sink's last blending struct, unshifted */
+} g_planes[4];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_armed, g_hooked;
 static int hook_cb(struct dl_phdr_info *info, size_t size, void *data);
@@ -142,26 +167,63 @@ static void *conf_watch(void *arg) {
     return NULL;
 }
 
+/* The slot of (h, plane), a new one if there is room; -1 if not. Call with g_mu held. */
+static int slot_of(void *h, uint8_t plane) {
+    int i;
+    for (i = 0; i < 4; i++)
+        if (g_planes[i].h == h && g_planes[i].plane == plane) return i;
+    for (i = 0; i < 4 && g_planes[i].h; i++) {}
+    if (i == 4) return -1;
+    memset(&g_planes[i], 0, sizeof g_planes[i]);
+    g_planes[i].h = h;
+    g_planes[i].plane = plane;
+    g_planes[i].gen = -1;
+    return i;
+}
+
+/* The sink's centring, moved by half of what the crop takes away. Call with g_mu held. */
+static struct blend_arg shifted(int i, const struct crop_arg *c) {
+    struct blend_arg b = g_planes[i].blend;
+    if (c->en && g_planes[i].fw >= c->w && g_planes[i].fh >= c->h) {
+        b.x += (int32_t)(g_planes[i].fw - c->w) / 2;
+        b.y += (int32_t)(g_planes[i].fh - c->h) / 2;
+    }
+    return b;
+}
+
+static int hook_blend(void *h, uint8_t plane, struct blend_arg *arg) {
+    if (!arg) return real_blend(h, plane, arg);
+    pthread_mutex_lock(&g_mu);
+    int i = slot_of(h, plane);
+    struct blend_arg b = *arg;
+    if (i >= 0) {
+        g_planes[i].blend = *arg;
+        g_planes[i].have_blend = 1;
+        b = shifted(i, &g_want);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return real_blend(h, plane, &b);
+}
+
 static int hook_push(void *h, uint8_t plane, void *frame) {
     long long t = now_ms();
     pthread_mutex_lock(&g_mu);
-    int i, gen = g_gen;
+    int gen = g_gen;
     struct crop_arg c = g_want;
-    for (i = 0; i < 4; i++)
-        if (g_planes[i].h == h && g_planes[i].plane == plane) break;
-    if (i == 4)
-        for (i = 0; i < 4 && g_planes[i].h; i++) {}
-    int apply = 0, resumed = 0;
-    if (i < 4) {
-        if (!g_planes[i].h) {
-            g_planes[i].h = h;
-            g_planes[i].plane = plane;
-            g_planes[i].gen = -1;
+    int i = slot_of(h, plane);
+    int apply = 0, resumed = 0, have_blend = 0;
+    struct blend_arg b;
+    if (i >= 0) {
+        if (frame) {                              /* duss_frame_buffer: width +0x38, height +0x3c */
+            g_planes[i].fw = *(const uint32_t *)((const uint8_t *)frame + 0x38);
+            g_planes[i].fh = *(const uint32_t *)((const uint8_t *)frame + 0x3c);
         }
         resumed = g_planes[i].last_ms && t - g_planes[i].last_ms > 150;
         apply = g_planes[i].gen != gen || resumed;
         g_planes[i].gen = gen;
         g_planes[i].last_ms = t;
+        have_blend = g_planes[i].have_blend;
+        b = shifted(i, &c);
     }
     pthread_mutex_unlock(&g_mu);
     /* Nothing to undo on a plane we never cropped. */
@@ -169,6 +231,10 @@ static int hook_push(void *h, uint8_t plane, void *frame) {
         int r = real_crop(h, plane, &c);
         logf_("plane %u%s: crop_set en %u %u,%u %ux%u -> %d", plane, resumed ? " (resumed)" : "", c.en, c.x, c.y,
               c.w, c.h, r);
+        if (have_blend && real_blend) {
+            r = real_blend(h, plane, &b);
+            logf_("plane %u: position %d,%d -> %d", plane, b.x, b.y, r);
+        }
     }
     return real_push(h, plane, frame);
 }
@@ -198,29 +264,33 @@ static int hook_cb(struct dl_phdr_info *info, size_t size, void *data) {
         else if (d->d_tag == DT_PLTRELSZ) pltrelsz = d->d_un.d_val;
     }
     if (!symtab || !strtab || !jmprel) return 1;
+    /* the HAL itself, not the slots: an earlier copy of this hook may sit there */
+    void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_NOLOAD);
+    real_blend = hal ? (blend_fn)dlsym(hal, BLEND_SYM) : NULL;
+    void *orig_push = hal ? dlsym(hal, PUSH_SYM) : NULL;
+    long pg = sysconf(_SC_PAGESIZE);
+    int hooked = 0;
     for (size_t o = 0; o < pltrelsz / sizeof *jmprel; o++) {
         const ElfW(Rela) *r = &jmprel[o];
-        if (strcmp(strtab + symtab[ELF64_R_SYM(r->r_info)].st_name, PUSH_SYM)) continue;
+        const char *sym = strtab + symtab[ELF64_R_SYM(r->r_info)].st_name;
+        void *hook;
+        if (!strcmp(sym, PUSH_SYM)) hook = (void *)hook_push;
+        else if (!strcmp(sym, BLEND_SYM) && real_blend) hook = (void *)hook_blend;
+        else continue;
         void **slot = (void **)(info->dlpi_addr + r->r_offset);
-        if (*slot == (void *)hook_push) { *done = 1; return 1; }
-        long pg = sysconf(_SC_PAGESIZE);
         uintptr_t page = (uintptr_t)slot & ~(uintptr_t)(pg - 1);
         if (mprotect((void *)page, (size_t)pg, PROT_READ | PROT_WRITE)) {
             logf_("mprotect: %s", strerror(errno));
-            return 1;
+            continue;
         }
-        /* the HAL itself, not the slot: an earlier copy of this hook may sit there */
-        void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_NOLOAD);
-        void *orig = hal ? dlsym(hal, PUSH_SYM) : NULL;
-        real_push = (push_fn)(orig ? orig : *slot);
-        __atomic_store_n(slot, (void *)hook_push, __ATOMIC_SEQ_CST);
+        if (hook == (void *)hook_push) real_push = (push_fn)(orig_push ? orig_push : *slot);
+        __atomic_store_n(slot, hook, __ATOMIC_SEQ_CST);
         mprotect((void *)page, (size_t)pg, PROT_READ);   /* RELRO: read-only again */
-        logf_("%s: push_frame hooked", name);
-        *done = 1;
-        return 1;
+        logf_("%s: %s hooked", name, sym);
+        hooked |= hook == (void *)hook_push;
     }
-    logf_("%s does not import %s", name, PUSH_SYM);
-    *done = -1;                                      /* do not look again */
+    if (!hooked) logf_("%s does not import %s", name, PUSH_SYM);
+    *done = hooked ? 1 : -1;                         /* either way: do not look again */
     return 1;
 }
 
