@@ -9,7 +9,8 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-/* The newest live process whose /proc/<pid>/comm is `comm`; 0 if there is none. */
+/* The newest live process whose /proc/<pid>/comm is `comm` (its first 15 characters: the
+ * kernel keeps no more); 0 if there is none. */
 pid_t inject_find(const char *comm);
 
 /* Whether a mapping of `pid` has `substr` in its path: 1 yes, 0 no, -1 process gone. */

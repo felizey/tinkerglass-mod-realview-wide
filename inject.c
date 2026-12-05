@@ -115,7 +115,7 @@ pid_t inject_find(const char *comm) {
         snprintf(p, sizeof p, "/proc/%s/comm", e->d_name);
         if (read_small(p, b, sizeof b) < 0) continue;
         b[strcspn(b, "\n")] = 0;
-        if (strcmp(b, comm)) continue;
+        if (strncmp(b, comm, 15)) continue;             /* the kernel keeps 15 characters */
         snprintf(p, sizeof p, "/proc/%s/stat", e->d_name);
         if (read_small(p, b, sizeof b) < 0) continue;
         const char *s = strrchr(b, ')');
@@ -296,6 +296,9 @@ static void resume_all(struct thread *th, int n) {
             wait_stop(th[i].tid, 200, &st);
         }
         ptrace(PTRACE_DETACH, th[i].tid, NULL, NULL);
+        /* a thread that died while we traced it is ours to reap, or it stays a zombie */
+        int st;
+        while (waitpid(th[i].tid, &st, __WALL | WNOHANG) > 0) {}
     }
 }
 
@@ -343,6 +346,22 @@ out:
     return rc;
 }
 
+/* Is `pc` inside the dynamic linker? A dlopen() from there re-enters a linker that is in the
+ * middle of loading something and aborts the process ("Load CHECK 'did_read_' failed"). */
+static int in_linker(pid_t pid, uint64_t pc) {
+    char p[64], line[512];
+    snprintf(p, sizeof p, "/proc/%d/maps", (int)pid);
+    FILE *f = fopen(p, "re");
+    if (!f) return 0;
+    int hit = 0;
+    while (!hit && fgets(line, sizeof line, f)) {
+        unsigned long long a, b;
+        if (sscanf(line, "%llx-%llx", &a, &b) == 2 && pc >= a && pc < b) hit = strstr(line, "/linker64") != NULL;
+    }
+    fclose(f);
+    return hit;
+}
+
 static int poke(int memfd, uint64_t addr, const char *s) {
     size_t n = strlen(s) + 1;
     return pwrite(memfd, s, n, (off_t)addr) == (ssize_t)n ? 0 : -1;
@@ -379,12 +398,26 @@ int inject_call(pid_t pid, const char *lib, const char *sym, const char *arg, in
     int n = 0, rc = -1, memfd = -1;
     uint64_t page = 0, x;
     struct thread *t = NULL;
-    if (stop_all(pid, th, &n) < 0) goto out;
-    for (int i = 0; i < n; i++)
-        if (th[i].tid == pid && th[i].stopped) t = &th[i];   /* the main thread: its TLS is set up */
-    if (!t) {
-        fail("the main thread did not stop");
-        goto out;
+    for (int tries = 0;; tries++) {
+        if (stop_all(pid, th, &n) < 0) goto out;
+        t = NULL;
+        for (int i = 0; i < n; i++)
+            if (th[i].tid == pid && th[i].stopped) t = &th[i];   /* the main thread: its TLS is set up */
+        if (!t) {
+            fail("the main thread did not stop");
+            goto out;
+        }
+        int busy = 0;                                   /* any thread: the linker's lock */
+        for (int i = 0; i < n && !busy; i++) busy = th[i].stopped && in_linker(pid, th[i].saved.pc);
+        if (!busy) break;
+        resume_all(th, n);                              /* let it finish that load */
+        n = 0;
+        t = NULL;
+        if (tries >= 100) {
+            fail("the main thread stays in the linker");
+            goto out;
+        }
+        sleep_ms(10);
     }
     /* below the interrupted sp, 16-aligned, clear of the red zone */
     uint64_t sp = (t->saved.sp - 0x800) & ~(uint64_t)0xf;
