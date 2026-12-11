@@ -29,11 +29,15 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
@@ -46,6 +50,9 @@
 #define CAMERA TG_REALVIEW_WIDE_CAMERA_PROCESS
 #define MEDIA TG_REALVIEW_WIDE_MEDIA_PROCESS
 #define UI TG_REALVIEW_WIDE_UI_PROCESS
+#define CAMERA_PROP TG_REALVIEW_WIDE_CAMERA_SERVICE_PROP
+#define MEDIA_PROP TG_REALVIEW_WIDE_MEDIA_SERVICE_PROP
+#define UI_PROP TG_REALVIEW_WIDE_UI_SERVICE_PROP
 #define LIB_NAME "/realview_wide.so"
 /* camera.c's addresses and the sensor register values belong to this build. */
 #define BUILD_TESTED TG_REALVIEW_WIDE_BUILD_TESTED
@@ -78,6 +85,7 @@ static volatile sig_atomic_t g_term, g_handover, g_stop;   /* g_stop: either of 
 static pid_t g_cam, g_media;          /* the processes that carry our library */
 static long g_cam_armed;              /* when g_cam got the mode (ms) */
 static int g_crop_failures;           /* the mode's crop is not published yet: tries so far */
+static int g_wake = -1;               /* eventfd: a watched service changed state, or a signal came */
 
 static void logf_(const char *fmt, ...) {
     char line[600];
@@ -107,8 +115,15 @@ static long now_ms(void) {
     return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
 }
 
-static void on_term(int s) { (void)s; g_term = g_stop = 1; }
-static void on_handover(int s) { (void)s; g_handover = g_stop = 1; }
+static void wake(void) {
+    int e = errno;
+    uint64_t one = 1;
+    (void)!write(g_wake, &one, sizeof one);
+    errno = e;
+}
+
+static void on_term(int s) { (void)s; g_term = g_stop = 1; wake(); }
+static void on_handover(int s) { (void)s; g_handover = g_stop = 1; wake(); }
 static int stopping(void) { return g_stop; }
 
 /* Written whole, then renamed: the readers never see half a file. Readable by the DJI
@@ -133,6 +148,12 @@ static int set_crop(const char *crop) {
     return -1;
 }
 
+static int svc_running(const char *prop) {
+    char v[PROP_VALUE_MAX] = {0};
+    __system_property_get(prop, v);
+    return !strcmp(v, "running");
+}
+
 static int prop_flag(const char *key) {
     char v[PROP_VALUE_MAX] = {0};
     if (__system_property_get(key, v) <= 0) return -1;
@@ -146,27 +167,30 @@ static int has_any_lib(pid_t pid) { return pid > 0 && inject_maps_has(pid, LIB_N
 
 /* ---- the display crop -------------------------------------------------------------------- */
 
+static pid_t g_disp_failed;
+static int g_disp_tries;
+
+static int display_given_up(pid_t p) { return p == g_disp_failed && g_disp_tries >= 3; }
+
 /* Called even when our library is mapped there already: only rvw_display_arm()'s answer says
  * the hook is armed (a second call just re-reads the file). Three tries per process: every
  * try stops all of its threads. */
 static int arm_display(void) {
-    static pid_t failed;
-    static int tries;
     pid_t p = inject_find(MEDIA);
     if (!p) {
         logf_("display: no %s running", MEDIA);
         return -1;
     }
-    if (p != failed) tries = 0;
-    if (tries >= 3) return -1;
+    if (p != g_disp_failed) g_disp_tries = 0;
+    if (g_disp_tries >= 3) return -1;
     char err[200];
     long r = -1;
     int rc = inject_call(p, g_lib, "rvw_display_arm", g_disp_conf, 3000, &r, err, sizeof err);
     if (rc < 0 || r != 0) {
         logf_("display: injecting into %s (%d) failed: %s (%ld)%s", MEDIA, (int)p, err[0] ? err : "arm", r,
               rc == -2 ? "; its registers were not restored" : "");
-        failed = p;
-        if (++tries == 3) logf_("display: giving up on %s (%d): no crop", MEDIA, (int)p);
+        g_disp_failed = p;
+        if (++g_disp_tries == 3) logf_("display: giving up on %s (%d): no crop", MEDIA, (int)p);
         return -1;
     }
     logf_("display: armed in %s (%d)", MEDIA, (int)p);
@@ -273,6 +297,93 @@ static int back_to_stock(const char *why) {
     g_cam = 0;
     if (rc < 0) logf_("stock is not fully restored");
     return rc;
+}
+
+/* DJI restarted the camera (its power scripts do): the new one is stock. 1: look again at once
+ * (a camera that missed the mode), -1: gave up, back to stock. */
+static int check_camera(void) {
+    static int failures, crashes;
+    static long fail_t0, crash_t0;
+    long seen = now_ms();
+    pid_t p = g_cam && inject_alive(g_cam, CAMERA) ? g_cam : inject_find(CAMERA);
+    /* init says "running" right after its fork, before the exec gives the process its name */
+    if (!p && svc_running(CAMERA_PROP)) p = wait_camera(0, 1000, &seen);
+    if (p == g_cam) return 0;
+    set_crop("off");
+    /* A camera that dies soon after getting the mode is the mode's fault: twice in two
+     * minutes and it stays stock (every crash also costs a core dump in /blackbox). */
+    if (g_cam && now_ms() - g_cam_armed < 60000) {
+        if (!crash_t0 || now_ms() - crash_t0 > 120000) {
+            crash_t0 = now_ms();
+            crashes = 0;
+        }
+        logf_("camera: %d ended %ld s after getting the mode", (int)g_cam, (now_ms() - g_cam_armed) / 1000);
+        if (++crashes >= 2) {
+            back_to_stock("the camera does not survive this mode");
+            return -1;
+        }
+    }
+    g_cam = 0;
+    g_crop_failures = 0;
+    if (!p) return 0;                                   /* off for now: wait for it */
+    logf_("camera: restarted by the firmware (%d)", (int)p);
+    if (arm_camera(p, seen) == 0 || apply_camera() == 0) {
+        g_crop_failures = set_crop(g_mode->crop) < 0;
+        return 0;
+    }
+    if (!fail_t0 || now_ms() - fail_t0 > 120000) {
+        fail_t0 = now_ms();
+        failures = 0;
+    }
+    if (++failures >= 3) {
+        back_to_stock("the camera keeps failing");
+        return -1;
+    }
+    return 1;
+}
+
+/* ---- noticing changes -------------------------------------------------------------------- */
+
+/* One thread per init state property (init.svc.<service>), asleep in a futex on the property's
+ * serial until init changes it: a service starts, stops or restarts. No wakeups while nothing
+ * happens. A property not set since boot is waited for on the global serial, which every
+ * property change wakes, until it appears. */
+static void *watch_prop(void *name) {
+    const prop_info *pi;
+    uint32_t s = __system_property_area_serial();
+    while (!(pi = __system_property_find(name))) __system_property_wait(NULL, s, &s, NULL);
+    s = __system_property_serial(pi);
+    wake();                                             /* a change before this one: look now */
+    for (;;)
+        if (__system_property_wait(pi, s, &s, NULL)) wake();
+    return NULL;
+}
+
+/* The signals stay with the main thread, whose sleeps they cut short. */
+static int start_watch(void) {
+    static const char *props[] = {CAMERA_PROP, MEDIA_PROP, UI_PROP};
+    g_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (g_wake < 0) return -1;
+    sigset_t ours, old;
+    sigemptyset(&ours);
+    sigaddset(&ours, SIGTERM);
+    sigaddset(&ours, SIGINT);
+    sigaddset(&ours, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &ours, &old);
+    int rc = 0;
+    for (unsigned i = 0; i < sizeof props / sizeof props[0]; i++) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, watch_prop, (void *)props[i]) == 0) pthread_detach(t);
+        else rc = -1;
+    }
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return rc;
+}
+
+/* *t: the poll timeout so far (-1: none); due in `ms` at the latest. */
+static void due_in(long *t, long ms) {
+    if (ms < 0) ms = 0;
+    if (*t < 0 || ms < *t) *t = ms;
 }
 
 /* ---- the setting and the single instance ------------------------------------------------- */
@@ -425,10 +536,15 @@ int main(int argc, char **argv) {
     arm_display();
     g_crop_failures = set_crop(g_mode->crop) < 0;
 
-    /* Idle cost: the camera every 100 ms (a DJI restart has to be caught before its sensor
-     * probe), by its pid while it lives; the media server and the UI once a second. */
-    int failures = 0, crashes = 0;
-    long fail_t0 = 0, ui_missing = 0, crash_t0 = 0, slow_due = 0;
+    if (start_watch() < 0) {
+        logf_("cannot watch the services: %s", strerror(errno));
+        back_to_stock("no watch");
+        return 1;
+    }
+
+    /* Idle cost: none. Each pass runs when a watched service changes state, on a signal, or
+     * while a retry or the UI's grace period is due. */
+    long crop_due = 0, ui_missing = 0, timeout = 0;     /* the first pass looks at everything */
     pid_t written = -1;
     while (!stopping()) {
         if (g_cam != written) {                         /* for the next instance (handover) */
@@ -437,62 +553,35 @@ int main(int argc, char **argv) {
             write_file(state, g_cam ? want_state : "");
             written = g_cam;
         }
-        sleep_ms(100);
-        if (stopping()) break;
-
-        /* DJI restarted the camera (its power scripts do): the new one is stock. */
-        long seen = now_ms();
-        pid_t p = g_cam && inject_alive(g_cam, CAMERA) ? g_cam : inject_find(CAMERA);
-        if (p != g_cam) {
-            set_crop("off");
-            /* A camera that dies soon after getting the mode is the mode's fault: twice in two
-             * minutes and it stays stock (every crash also costs a core dump in /blackbox). */
-            if (g_cam && now_ms() - g_cam_armed < 60000) {
-                if (!crash_t0 || now_ms() - crash_t0 > 120000) {
-                    crash_t0 = now_ms();
-                    crashes = 0;
-                }
-                logf_("camera: %d ended %ld s after getting the mode", (int)g_cam, (now_ms() - g_cam_armed) / 1000);
-                if (++crashes >= 2) {
-                    g_cam = 0;
-                    back_to_stock("the camera does not survive this mode");
-                    break;
-                }
-            }
-            g_cam = 0;
-            g_crop_failures = 0;
-            if (!p) continue;                           /* off for now: wait for it */
-            logf_("camera: restarted by the firmware (%d)", (int)p);
-            int ok = arm_camera(p, seen) == 0 || apply_camera() == 0;
-            if (!ok) {
-                if (!fail_t0 || now_ms() - fail_t0 > 120000) {
-                    fail_t0 = now_ms();
-                    failures = 0;
-                }
-                if (++failures >= 3) {
-                    back_to_stock("the camera keeps failing");
-                    break;
-                }
-                continue;
-            }
-            g_crop_failures = set_crop(g_mode->crop) < 0;
+        struct pollfd w = {g_wake, POLLIN, 0};
+        if (poll(&w, 1, (int)timeout) > 0) {
+            uint64_t v;
+            (void)!read(g_wake, &v, sizeof v);
         }
-        if (now_ms() < slow_due) continue;
-        slow_due = now_ms() + 1000;
+        if (stopping()) break;
+        timeout = -1;
+
+        int cam = check_camera();
+        if (cam < 0) break;
+        if (cam > 0) due_in(&timeout, 0);
         /* Without the crop the picture has a flickering band: a mode that cannot show it goes. */
-        if (g_crop_failures) {
+        if (g_crop_failures && now_ms() >= crop_due) {
+            crop_due = now_ms() + 1000;
             if (set_crop(g_mode->crop) == 0) g_crop_failures = 0;
             else if (++g_crop_failures >= 5) {
                 back_to_stock("cannot publish the crop");
                 break;
             }
         }
+        if (g_crop_failures) due_in(&timeout, crop_due - now_ms());
         /* The media server came back: it has lost the crop hook. */
         pid_t m = g_media && inject_alive(g_media, MEDIA) ? g_media : inject_find(MEDIA);
-        if (m && m != g_media) {
+        if (m && m != g_media && !display_given_up(m)) {
             sleep_ms(1000);
             arm_display();
         }
+        /* not armed yet, or init's "running" before the exec: try again in a second */
+        if (m ? m != g_media && !display_given_up(m) : svc_running(MEDIA_PROP)) due_in(&timeout, 1000);
         /* Session over (tg stop), or the mod removed: nothing must outlive it. */
         if (ui_has_mod()) ui_missing = 0;
         else if (!ui_missing) ui_missing = now_ms();
@@ -500,6 +589,7 @@ int main(int argc, char **argv) {
             back_to_stock("the UI runs without the mod");
             break;
         }
+        if (ui_missing) due_in(&timeout, ui_missing + 15001 - now_ms());
     }
     if (g_term) back_to_stock("stopped");
     else if (g_handover) logf_("handing over to the new instance");
