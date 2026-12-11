@@ -14,9 +14,13 @@
  * push_frame in the sink, learns (handle, plane) of each eye from the frames
  * and applies the crop from a file the program writes:
  *
- *   crop = x,y,w,h      source rectangle in the frame (both eyes)
+ *   crop = x,y,w,h      source rectangle (both eyes), in a frame of the size `of` gives
  *   crop = off          crop disabled
+ *   of = WxH            the frame size the rectangle is for (default: the frame's own)
  *   log = <path>
+ *
+ * The rectangle is scaled to each plane's frame: PiP Real View pushes 1280 x 720 frames,
+ * the full-screen one (virtual liveview, the type without a drone) 1920 x 1080.
  *
  * Reopening Real View resets the plane's crop, so it is applied again whenever a
  * plane's frames resume after a pause, and whenever the file changes.
@@ -76,6 +80,7 @@ static crop_fn real_crop;
 static blend_fn real_blend;
 static char g_conf[256], g_log[256];
 static struct crop_arg g_want;          /* what the file asks for */
+static uint32_t g_of_w, g_of_h;         /* the frame size g_want is for; 0: as is */
 static int g_gen;                       /* bumped when it changes */
 static struct {
     void *h;
@@ -123,6 +128,7 @@ static void read_conf(void) {
     if (n <= 0) return;
     buf[n] = 0;
     struct crop_arg c = g_want;
+    uint32_t of_w = 0, of_h = 0;
     for (char *line = buf; line && *line;) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = 0;
@@ -139,18 +145,24 @@ static void read_conf(void) {
                     memset(&c, 0, sizeof c);
                     c.en = 1; c.x = x; c.y = y; c.w = w; c.h = h;
                 }
+            } else if (!strcmp(line, "of")) {
+                if (sscanf(v, "%ux%u", &w, &h) != 2) w = h = 0;
+                of_w = w;
+                of_h = h;
             } else if (!strcmp(line, "log")) {
                 snprintf(g_log, sizeof g_log, "%.*s", (int)strcspn(v, " \t\r"), v);
             }
         }
         line = nl ? nl + 1 : NULL;
     }
-    if (memcmp(&c, &g_want, sizeof c)) {
+    if (memcmp(&c, &g_want, sizeof c) || of_w != g_of_w || of_h != g_of_h) {
         pthread_mutex_lock(&g_mu);
         g_want = c;
+        g_of_w = of_w;
+        g_of_h = of_h;
         g_gen++;
         pthread_mutex_unlock(&g_mu);
-        if (c.en) logf_("crop %u,%u %ux%u", c.x, c.y, c.w, c.h);
+        if (c.en) logf_("crop %u,%u %ux%u of %ux%u", c.x, c.y, c.w, c.h, of_w, of_h);
         else logf_("crop off");
     }
 }
@@ -181,6 +193,19 @@ static int slot_of(void *h, uint8_t plane) {
     return i;
 }
 
+/* The wanted crop for plane i's frames. Call with g_mu held. */
+static struct crop_arg crop_for(int i) {
+    struct crop_arg c = g_want;
+    uint32_t fw = g_planes[i].fw, fh = g_planes[i].fh;
+    if (c.en && g_of_w && g_of_h && fw && fh && (fw != g_of_w || fh != g_of_h)) {
+        c.x = (uint32_t)((uint64_t)c.x * fw / g_of_w);
+        c.w = (uint32_t)((uint64_t)c.w * fw / g_of_w);
+        c.y = (uint32_t)((uint64_t)c.y * fh / g_of_h);
+        c.h = (uint32_t)((uint64_t)c.h * fh / g_of_h);
+    }
+    return c;
+}
+
 /* The sink's centring, moved by half of what the crop takes away. Call with g_mu held. */
 static struct blend_arg shifted(int i, const struct crop_arg *c) {
     struct blend_arg b = g_planes[i].blend;
@@ -199,7 +224,8 @@ static int hook_blend(void *h, uint8_t plane, struct blend_arg *arg) {
     if (i >= 0) {
         g_planes[i].blend = *arg;
         g_planes[i].have_blend = 1;
-        b = shifted(i, &g_want);
+        struct crop_arg c = crop_for(i);
+        b = shifted(i, &c);
     }
     pthread_mutex_unlock(&g_mu);
     return real_blend(h, plane, &b);
@@ -214,11 +240,15 @@ static int hook_push(void *h, uint8_t plane, void *frame) {
     int apply = 0, resumed = 0, have_blend = 0;
     struct blend_arg b;
     if (i >= 0) {
+        uint32_t fw0 = g_planes[i].fw, fh0 = g_planes[i].fh;
         if (frame) {                              /* duss_frame_buffer: width +0x38, height +0x3c */
             g_planes[i].fw = *(const uint32_t *)((const uint8_t *)frame + 0x38);
             g_planes[i].fh = *(const uint32_t *)((const uint8_t *)frame + 0x3c);
         }
-        resumed = g_planes[i].last_ms && t - g_planes[i].last_ms > 150;
+        /* a new frame size (PiP or full screen) needs its own crop */
+        resumed = (g_planes[i].last_ms && t - g_planes[i].last_ms > 150) ||
+                  (frame && c.en && fw0 && (g_planes[i].fw != fw0 || g_planes[i].fh != fh0));
+        c = crop_for(i);
         apply = g_planes[i].gen != gen || resumed;
         g_planes[i].gen = gen;
         g_planes[i].last_ms = t;

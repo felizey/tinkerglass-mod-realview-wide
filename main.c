@@ -64,14 +64,15 @@
 static const struct mode {
     const char *name;
     const char *camera;      /* camera.c config, NULL = stock camera */
-    const char *crop;        /* display crop */
+    const char *crop;        /* display crop, in a PiP frame (display.c scales it to others) */
+    const char *of;          /* that frame's size */
 } MODES[] = {
-    {"stock", NULL, "off"},
+    {"stock", NULL, "off", ""},
     /* the ISP's own crop: the real image ends just before x = 944 of the 1280 x 720 output */
-    {"wide", SENSOR_WIDE "res = 0\nports = 0\nlvh = 0\n", "0,0,928,720"},
+    {"wide", SENSOR_WIDE "res = 0\nports = 0\nlvh = 0\n", "0,0,928,720", "1280x720"},
     /* liveview 1280 x 542 (letterbox): the ISP scales the whole 1920 x 814 frame, the real
      * 1296 columns become the left 852 */
-    {"full", SENSOR_WIDE "res = 1\nports = 1\nlvh = 542\n", "0,0,852,542"},
+    {"full", SENSOR_WIDE "res = 1\nports = 1\nlvh = 542\n", "0,0,852,542", "1280x542"},
 };
 
 static char g_run[256], g_cfg[256], g_lib[300], g_log[300], g_cam_conf[300], g_disp_conf[300];
@@ -128,7 +129,7 @@ static int write_file(const char *path, const char *text) {
 
 static void set_crop(const char *crop) {
     char text[400];
-    snprintf(text, sizeof text, "crop = %s\nlog = %s\n", crop, g_log);
+    snprintf(text, sizeof text, "crop = %s\nof = %s\nlog = %s\n", crop, g_mode->of, g_log);
     if (write_file(g_disp_conf, text) < 0) logf_("cannot write %s: %s", g_disp_conf, strerror(errno));
 }
 
