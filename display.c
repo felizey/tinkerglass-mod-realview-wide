@@ -87,6 +87,7 @@ static struct {
     uint8_t plane;
     int gen;
     long long last_ms;
+    long long retry_ms;           /* a rejected crop is tried again from then on */
     uint32_t fw, fh;              /* the frame size, from the frames */
     int have_blend;
     struct blend_arg blend;       /* the sink's last blending struct, unshifted */
@@ -249,7 +250,7 @@ static int hook_push(void *h, uint8_t plane, void *frame) {
         resumed = (g_planes[i].last_ms && t - g_planes[i].last_ms > 150) ||
                   (frame && c.en && fw0 && (g_planes[i].fw != fw0 || g_planes[i].fh != fh0));
         c = crop_for(i);
-        apply = g_planes[i].gen != gen || resumed;
+        apply = (g_planes[i].gen != gen && t >= g_planes[i].retry_ms) || resumed;
         g_planes[i].gen = gen;
         g_planes[i].last_ms = t;
         have_blend = g_planes[i].have_blend;
@@ -261,7 +262,12 @@ static int hook_push(void *h, uint8_t plane, void *frame) {
         int r = real_crop(h, plane, &c);
         logf_("plane %u%s: crop_set en %u %u,%u %ux%u -> %d", plane, resumed ? " (resumed)" : "", c.en, c.x, c.y,
               c.w, c.h, r);
-        if (have_blend && real_blend) {
+        if (r != 0) {                             /* pending again, once a second */
+            pthread_mutex_lock(&g_mu);
+            g_planes[i].gen = -1;
+            g_planes[i].retry_ms = t + 1000;
+            pthread_mutex_unlock(&g_mu);
+        } else if (have_blend && real_blend) {
             r = real_blend(h, plane, &b);
             logf_("plane %u: position %d,%d -> %d", plane, b.x, b.y, r);
         }
