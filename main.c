@@ -362,19 +362,22 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* A camera that already runs this mode (a handover from the previous instance) stays. */
-    char state[300], cur[64] = "";
+    /* A camera that already runs this mode (a handover from the previous instance) stays, with
+     * the time it got the mode: "<pid> <mode> <armed ms, CLOCK_MONOTONIC>". */
+    char state[300], cur[96] = "", cur_mode[16] = "";
     snprintf(state, sizeof state, "%s/applied", g_run);
     int sfd = open(state, O_RDONLY | O_CLOEXEC);
     if (sfd >= 0) {
         (void)!read(sfd, cur, sizeof cur - 1);
         close(sfd);
     }
+    int cur_pid = 0;
+    long cur_armed = 0;
     pid_t cam = inject_find(CAMERA);
-    char want_state[64];
-    snprintf(want_state, sizeof want_state, "%d %s\n", (int)cam, g_mode->name);
-    if (cam && has_lib(cam) && !strcmp(cur, want_state)) {
+    if (cam && has_lib(cam) && sscanf(cur, "%d %15s %ld", &cur_pid, cur_mode, &cur_armed) == 3 &&
+        cur_pid == (int)cam && !strcmp(cur_mode, g_mode->name)) {
         g_cam = cam;
+        g_cam_armed = cur_armed;
         logf_("camera: %d already runs %s", (int)cam, g_mode->name);
     } else {
         set_crop("off");
@@ -391,7 +394,8 @@ int main(int argc, char **argv) {
     pid_t written = -1;
     while (!stopping()) {
         if (g_cam != written) {                         /* for the next instance (handover) */
-            snprintf(want_state, sizeof want_state, "%d %s\n", (int)g_cam, g_mode->name);
+            char want_state[96];
+            snprintf(want_state, sizeof want_state, "%d %s %ld\n", (int)g_cam, g_mode->name, g_cam_armed);
             write_file(state, g_cam ? want_state : "");
             written = g_cam;
         }
