@@ -14,8 +14,8 @@
  * picture). Nothing is written outside our run folder; a camera restart or a power
  * cycle undoes everything.
  *
- * Started by the preload (rvw.c) when the UI starts and when the setting changes; one
- * instance at a time, the newest wins. While wide is on it stays and re-applies
+ * Started by the preload (rvw.c) when the UI starts and when the setting changes, with the
+ * mode as argument; one instance at a time, the newest wins. While wide is on it stays and re-applies
  * the mode when DJI restarts either process. Back to stock: on the setting, on SIGTERM,
  * when the UI runs without the mod, or when the camera keeps failing.
  *
@@ -71,7 +71,7 @@ static const struct mode {
     {"wide", SENSOR_WIDE "res = 0\nports = 0\n", "0,0,928,720", "1280x720"},
 };
 
-static char g_run[256], g_cfg[256], g_lib[300], g_log[300], g_cam_conf[300], g_disp_conf[300];
+static char g_run[256], g_lib[300], g_log[300], g_cam_conf[300], g_disp_conf[300];
 static const struct mode *g_mode;
 static volatile sig_atomic_t g_term, g_handover;
 static pid_t g_cam, g_media;          /* the processes that carry our library */
@@ -272,22 +272,6 @@ static int back_to_stock(const char *why) {
 
 /* ---- the setting and the single instance ------------------------------------------------- */
 
-static const struct mode *config_mode(void) {
-    char buf[2048];
-    const char *want = "stock";
-    int fd = open(g_cfg, O_RDONLY | O_CLOEXEC);
-    ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
-    if (fd >= 0) close(fd);
-    if (n > 0) {
-        buf[n] = 0;
-        for (char *l = strtok(buf, "\n"); l; l = strtok(NULL, "\n"))
-            if (!strncmp(l, "mode=", 5)) want = l + 5;
-    }
-    for (unsigned i = 0; i < sizeof MODES / sizeof MODES[0]; i++)
-        if (!strcmp(MODES[i].name, want)) return &MODES[i];
-    return &MODES[0];
-}
-
 /* The newest instance wins: it asks the running one to hand over (SIGUSR1: leave
  * everything as it is), then takes the lock. */
 static int take_lock(void) {
@@ -320,13 +304,12 @@ static int ui_has_mod(void) {
 }
 
 int main(int argc, char **argv) {
-    const char *run = getenv("TG_RUN_DIR"), *cfg = getenv("TG_CONFIG_FILE");
-    if (!run || !*run || !cfg) {
-        fprintf(stderr, "realview_wide: start it through tinkerglass (TG_RUN_DIR, TG_CONFIG_FILE)\n");
+    const char *run = getenv("TG_RUN_DIR");
+    if (!run || !*run) {
+        fprintf(stderr, "realview_wide: start it through tinkerglass (TG_RUN_DIR)\n");
         return 2;
     }
     snprintf(g_run, sizeof g_run, "%s", run);
-    snprintf(g_cfg, sizeof g_cfg, "%s", cfg);
     snprintf(g_log, sizeof g_log, "%s/realview_wide.log", g_run);
     snprintf(g_cam_conf, sizeof g_cam_conf, "%s/camera.conf", g_run);
     snprintf(g_disp_conf, sizeof g_disp_conf, "%s/display.conf", g_run);
@@ -343,10 +326,10 @@ int main(int argc, char **argv) {
     }
     snprintf(g_lib, sizeof g_lib, "%s%s", exe, LIB_NAME);
 
-    g_mode = config_mode();
-    if (argc > 1)
-        for (unsigned i = 0; i < sizeof MODES / sizeof MODES[0]; i++)
-            if (!strcmp(argv[1], MODES[i].name)) g_mode = &MODES[i];
+    /* the mode as the loader read the setting (rvw.c): one reader for both */
+    g_mode = &MODES[0];
+    for (unsigned i = 0; argc > 1 && i < sizeof MODES / sizeof MODES[0]; i++)
+        if (!strcmp(argv[1], MODES[i].name)) g_mode = &MODES[i];
 
     int lock = take_lock();
     if (lock < 0) {
