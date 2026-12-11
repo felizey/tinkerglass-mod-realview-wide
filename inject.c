@@ -11,7 +11,7 @@
  * libdl are mapped) and the on-disk ELF (the symbol's offset).
  *
  * Needs ptrace on the target: the goggles' policy gives our domain none, so this
- * works only while SELinux is permissive (main.c checks that first).
+ * relies on tinkerglass sessions running SELinux permissive.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */

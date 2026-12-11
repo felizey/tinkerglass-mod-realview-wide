@@ -14,10 +14,8 @@ The angles are measured against the raw sensor frames (±2°). The picture is ce
 wide modes and has no flickering edge. The vertical field stops at 43° because the camera
 pipeline accepts only 814 lines per frame: 1628 of the sensor's 1944 rows with 2× binning.
 
-Alpha. **`wide` and `full` need a session with SELinux permissive** (`tg start --permissive`, or the
-app's *Leave SELinux permissive*): the mod loads code into two DJI processes with `ptrace`, and
-the goggles' policy gives our domain no `ptrace`. Under enforcing the setting is logged and
-Real View stays stock.
+Alpha. The mod loads code into two DJI processes with `ptrace`, which the goggles' policy
+allows only because tinkerglass sessions run SELinux permissive.
 
 To stop the double tap from opening Real View, use core.display's setting (Settings > Display >
 *Double tap opens Real View*); it works with every mode here.

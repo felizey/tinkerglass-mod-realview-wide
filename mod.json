@@ -17,7 +17,7 @@
   "capabilities": [
     "wider Real View",
     "restarts the camera service when the mode changes",
-    "needs a permissive SELinux session"
+    "loads code into DJI's camera and media server (ptrace)"
   ],
   "build": {
     "preload": {

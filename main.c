@@ -20,9 +20,8 @@
  * the mode when DJI restarts either process. Back to stock: on the setting, on SIGTERM,
  * when the UI runs without the mod, or when the camera keeps failing.
  *
- * Injection needs ptrace, which the goggles' policy does not give our domain: the wide
- * modes work only while SELinux is permissive (tg start --permissive). Going back to
- * stock works either way.
+ * Injection needs ptrace, which the goggles' policy allows only because tinkerglass
+ * sessions run SELinux permissive.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -137,16 +136,6 @@ static int prop_flag(const char *key) {
     char v[PROP_VALUE_MAX] = {0};
     if (__system_property_get(key, v) <= 0) return -1;
     return atoi(v) ? 1 : 0;
-}
-
-/* While enforcing, reading the mode is itself denied: anything but "0" counts as enforcing. */
-static int permissive(void) {
-    char b[4] = {0};
-    int fd = open("/sys/fs/selinux/enforce", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    ssize_t n = read(fd, b, sizeof b - 1);
-    close(fd);
-    return n > 0 && b[0] == '0';
 }
 
 /* This build's library (a RAM try or an update is another path: it has to go in again). */
@@ -352,7 +341,7 @@ int main(int argc, char **argv) {
 
     char build[PROP_VALUE_MAX] = {0};
     __system_property_get("ro.dji.build.version", build);
-    logf_("mode %s (build %s, %s)", g_mode->name, build, permissive() ? "permissive" : "enforcing");
+    logf_("mode %s (build %s)", g_mode->name, build);
 
     if (!g_mode->camera) {
         back_to_stock("the setting");
@@ -361,11 +350,6 @@ int main(int argc, char **argv) {
     if (strcmp(build, BUILD_TESTED)) {
         logf_("the patches are for %s: staying stock", BUILD_TESTED);
         back_to_stock("other firmware");
-        return 1;
-    }
-    if (!permissive()) {
-        logf_("needs SELinux permissive (tg start --permissive): staying stock");
-        back_to_stock("enforcing");
         return 1;
     }
     char conf[1200];                                     /* camera.c logs here too */
