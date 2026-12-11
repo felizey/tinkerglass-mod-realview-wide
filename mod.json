@@ -3,9 +3,9 @@
   "sdk": "^1.0.0",
   "id": "realview_wide",
   "name": "Real View wide",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "summary": "A wider Real View: the front cameras' full-width binned readout, cropped to the real image on the display.",
-  "description": "Stock Real View shows the centre 1420 x 799 of the sensor window: about 39 x 22 degrees. Wide switches the sensor to its 2x2-binned full-width readout and crops the display to the real image: about 54 x 43 degrees at full size, centred, no flicker. Full field also keeps the left edge the ISP otherwise crops away: about 65 x 43 degrees, shown smaller (the display cannot scale). The mod restarts the camera and loads its code into DJI's camera and media server, in memory only; stock comes back with the setting, when the mod stops, or with a power cycle. Wide and full need a session with SELinux permissive (tg start --permissive or the app's Leave SELinux permissive): under enforcing, Real View stays stock. Off keeps the stock camera and makes the double tap do nothing while Real View is closed.",
+  "description": "Stock Real View shows the centre 1420 x 799 of the sensor window: about 39 x 22 degrees. Wide switches the sensor to its 2x2-binned full-width readout and crops the display to the real image: about 54 x 43 degrees at full size, centred, no flicker. Full field also keeps the left edge the ISP otherwise crops away: about 65 x 43 degrees, shown smaller (the display cannot scale). The mod restarts the camera and loads its code into DJI's camera and media server, in memory only; stock comes back with the setting, when the mod stops, or with a power cycle. To stop the double tap from opening Real View, use Settings > Display > Double tap opens Real View.",
   "authors": [{ "name": "Zuim" }],
   "license": "AGPL-3.0-or-later",
   "links": {
@@ -17,8 +17,7 @@
   "capabilities": [
     "wider Real View",
     "restarts the camera service when the mode changes",
-    "needs a permissive SELinux session",
-    "can switch the double tap off"
+    "needs a permissive SELinux session"
   ],
   "build": {
     "preload": {
@@ -33,10 +32,10 @@
     "mode": {
       "type": "enum",
       "label": "Real View",
-      "options": ["off", "stock", "wide", "full"],
+      "options": ["stock", "wide", "full"],
       "default": "stock",
       "live": true,
-      "help": "off: the double tap does nothing (Real View stays closed). stock: DJI's view, ~39 x 22 degrees. wide: ~54 x 43 degrees, full size. full: the whole sensor width, ~65 x 43 degrees, smaller. Changing between stock, wide and full restarts the camera (re-enter Real View afterwards). wide and full need SELinux permissive."
+      "help": "stock: DJI's view, ~39 x 22 degrees. wide: ~54 x 43 degrees, full size. full: the whole sensor width, ~65 x 43 degrees, smaller. A change restarts the camera: re-enter Real View afterwards."
     }
   }
 }
