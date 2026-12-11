@@ -3,8 +3,9 @@
  *
  * The program (main.c) applies the `mode` setting and keeps it applied. It is
  * started here when the UI starts with a wide mode set, and whenever the setting
- * changes (it is "live": no UI reload), with the mode as read here. Starting it again is
- * always safe: the new instance takes over from the running one.
+ * changes (it is "live": no UI reload), with the mode as read here and when it was read
+ * (CLOCK_BOOTTIME ms). Starting it again is always safe: the newest request takes over from
+ * the running one, an older one that arrives late is ignored.
  *
  * This library also carries camera.c and display.c, for the injection into the
  * camera and the media server; nothing of them runs in the UI.
@@ -20,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tg.h"
@@ -31,7 +33,7 @@ static const tg_host *H;
 
 /* ---- the program ---------------------------------------------------------------------------- */
 
-static void start_program(const char *mode) {
+static void start_program(const char *mode, const char *stamp) {
     char files[256], run[256], data[256], cfg[256], exe[300];
     if (H->path(TG_PATH_KIND_FILES, NULL, files, sizeof files) < 0 || H->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) < 0 ||
         H->path(TG_PATH_KIND_DATA, NULL, data, sizeof data) < 0 || H->path(TG_PATH_KIND_CONFIG, NULL, cfg, sizeof cfg) < 0)
@@ -58,7 +60,7 @@ static void start_program(const char *mode) {
     envp[k++] = e_data;
     envp[k++] = e_cfg;
     envp[k++] = e_root;
-    char *argv[] = {exe, (char *)mode, NULL};
+    char *argv[] = {exe, (char *)mode, (char *)stamp, NULL};
 
     /* The children report a failed fork or exec through the pipe; a successful exec closes it
      * (close-on-exec), so an empty read means the program runs. */
@@ -100,11 +102,14 @@ static void start_program(const char *mode) {
 }
 
 static void apply(int changed) {
-    char mode[16] = "stock";
+    char mode[16] = "stock", stamp[24];
     H->cfg_get(NULL, "mode", mode, sizeof mode);
+    struct timespec t;
+    clock_gettime(CLOCK_BOOTTIME, &t);
+    snprintf(stamp, sizeof stamp, "%lld", (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000);
     if (!strcmp(mode, "stock") && !changed) return;   /* stock at start: nothing to undo */
     TG_LOG(H, TG_INFO, "mode %s", mode);
-    start_program(mode);
+    start_program(mode, stamp);
 }
 
 __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {

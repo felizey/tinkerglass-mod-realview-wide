@@ -11,5 +11,6 @@
 #define TG_REALVIEW_WIDE_MEDIA_PROCESS "dji_media_server"
 #define TG_REALVIEW_WIDE_UI_PROCESS "dji_glasses"
 #define TG_REALVIEW_WIDE_BUILD_TESTED "10.00.67.17"
+#define TG_REALVIEW_WIDE_BOOT_ID_FILE "/proc/sys/kernel/random/boot_id"
 
 #endif /* TG_REALVIEW_WIDE_CONTRACT_H */

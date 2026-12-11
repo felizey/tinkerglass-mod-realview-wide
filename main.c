@@ -15,7 +15,7 @@
  * cycle undoes everything.
  *
  * Started by the preload (rvw.c) when the UI starts and when the setting changes, with the
- * mode as argument; one instance at a time, the newest wins. While wide is on it stays and re-applies
+ * mode and the time of the request as arguments; one instance at a time, the newest request wins. While wide is on it stays and re-applies
  * the mode when DJI restarts either process. Back to stock: on the setting, on SIGTERM,
  * when the UI runs without the mod, or when the camera keeps failing.
  *
@@ -275,27 +275,49 @@ static int back_to_stock(const char *why) {
 
 /* ---- the setting and the single instance ------------------------------------------------- */
 
-/* The newest instance wins: it asks the running one to hand over (SIGUSR1: leave
- * everything as it is), then takes the lock. */
-static int take_lock(void) {
-    char path[300];
+/* The newest request wins: its instance asks the running one to hand over (SIGUSR1: leave
+ * everything as it is), then takes the lock. The lock file says "<pid> <stamp> <boot id>" of the
+ * newest request that got it (an older file only "<pid>"); a request older than that one is
+ * stale (-2) and touches nothing. Stamp 0 (started by hand) is never stale. The stamps are
+ * CLOCK_BOOTTIME (rvw.c), so they only compare within one boot; the file is on /data. */
+static int take_lock(long long stamp) {
+    char path[300], boot[40] = "";
+    int bfd = open(TG_REALVIEW_WIDE_BOOT_ID_FILE, O_RDONLY | O_CLOEXEC);
+    if (bfd >= 0) {
+        (void)!read(bfd, boot, sizeof boot - 1);
+        close(bfd);
+        boot[strcspn(boot, "\n")] = 0;
+    }
     snprintf(path, sizeof path, "%s/%s", g_run, TG_REALVIEW_WIDE_LOCK_FILE);
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
-        char b[16] = {0};
+    pid_t signalled = 0;
+    long long newest = 0;
+    for (int i = 0, locked = 0;; i++) {
+        char b[96] = {0}, rec_boot[40] = "";
+        int pid = 0;
+        long long rec = 0;
         (void)!pread(fd, b, sizeof b - 1, 0);
-        pid_t old = (pid_t)atoi(b);
-        if (old > 1) kill(old, SIGUSR1);
-        int i;
-        for (i = 0; i < 100 && flock(fd, LOCK_EX | LOCK_NB) < 0; i++) sleep_ms(100);
+        if (sscanf(b, "%d %lld %39s", &pid, &rec, rec_boot) < 3 || !boot[0] || strcmp(rec_boot, boot)) rec = 0;
+        newest = rec;
+        if (stamp && stamp < rec) {
+            close(fd);
+            return -2;
+        }
+        if (locked) break;
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            locked = 1;                                 /* read the record again, under the lock */
+            continue;
+        }
         if (i == 100) {
             close(fd);
             return -1;
         }
+        if (pid > 1 && pid != signalled) kill(signalled = pid, SIGUSR1);
+        sleep_ms(100);
     }
-    char b[16];
-    int n = snprintf(b, sizeof b, "%d\n", (int)getpid());
+    char b[96];
+    int n = snprintf(b, sizeof b, "%d %lld %s\n", (int)getpid(), stamp > newest ? stamp : newest, boot[0] ? boot : "-");
     if (ftruncate(fd, 0) == 0) (void)!pwrite(fd, b, (size_t)n, 0);
     return fd;
 }
@@ -333,12 +355,16 @@ int main(int argc, char **argv) {
     }
     snprintf(g_lib, sizeof g_lib, "%s%s", exe, LIB_NAME);
 
-    /* the mode as the loader read the setting (rvw.c): one reader for both */
+    /* the mode as the loader read the setting, and when (rvw.c): one reader for both */
     g_mode = &MODES[0];
     for (unsigned i = 0; argc > 1 && i < sizeof MODES / sizeof MODES[0]; i++)
         if (!strcmp(argv[1], MODES[i].name)) g_mode = &MODES[i];
 
-    int lock = take_lock();
+    int lock = take_lock(argc > 2 ? atoll(argv[2]) : 0);
+    if (lock == -2) {
+        logf_("stale request, ignoring");
+        return 0;
+    }
     if (lock < 0) {
         logf_("another instance holds the lock: giving up");
         return 1;
