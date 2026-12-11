@@ -74,7 +74,7 @@ static const struct mode {
 
 static char g_run[256], g_lib[300], g_log[300], g_cam_conf[300], g_disp_conf[300];
 static const struct mode *g_mode;
-static volatile sig_atomic_t g_term, g_handover;
+static volatile sig_atomic_t g_term, g_handover, g_stop;   /* g_stop: either of them */
 static pid_t g_cam, g_media;          /* the processes that carry our library */
 static long g_cam_armed;              /* when g_cam got the mode (ms) */
 
@@ -97,7 +97,7 @@ static void logf_(const char *fmt, ...) {
 
 static void sleep_ms(long ms) {
     struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
-    while (nanosleep(&ts, &ts) < 0 && errno == EINTR && !g_term && !g_handover) {}
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR && !g_stop) {}
 }
 
 static long now_ms(void) {
@@ -106,9 +106,9 @@ static long now_ms(void) {
     return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
 }
 
-static void on_term(int s) { (void)s; g_term = 1; }
-static void on_handover(int s) { (void)s; g_handover = 1; }
-static int stopping(void) { return g_term || g_handover; }
+static void on_term(int s) { (void)s; g_term = g_stop = 1; }
+static void on_handover(int s) { (void)s; g_handover = g_stop = 1; }
+static int stopping(void) { return g_stop; }
 
 /* Written whole, then renamed: the readers never see half a file. Readable by the DJI
  * processes whatever their uid. */
@@ -222,11 +222,13 @@ static pid_t wait_camera(pid_t old, long ms, long *seen) {
     return 0;
 }
 
+/* Stopping (tgd kills us 3 s after SIGTERM): no waiting, and ctl.restart, which init completes
+ * for a camera that is still exiting, where a ctl.start would be ignored. */
 static void restart_camera(void) {
     __system_property_set("ctl.stop", CAMERA);
-    for (int i = 0; i < 40 && inject_find(CAMERA); i++) sleep_ms(50);
-    sleep_ms(1000);
-    if (prop_flag("dji.camera_service") != 0) __system_property_set("ctl.start", CAMERA);
+    for (int i = 0; i < 40 && !stopping() && inject_find(CAMERA); i++) sleep_ms(50);
+    if (!stopping()) sleep_ms(1000);
+    if (prop_flag("dji.camera_service") != 0) __system_property_set(stopping() ? "ctl.restart" : "ctl.start", CAMERA);
 }
 
 /* Restart the camera with our library in it; a few tries, the window is narrow. */
@@ -349,6 +351,7 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_handover;
     sigaction(SIGUSR1, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    inject_set_cancel(&g_stop);
 
     char build[PROP_VALUE_MAX] = {0};
     __system_property_get("ro.dji.build.version", build);

@@ -57,6 +57,9 @@
 #define LIBDL "/system/lib64/libdl.so"
 #define STOP_MS 3000
 #define CALL_MS 5000
+/* A remote call still running when the caller cancels gets this long to come back: a dlopen
+ * cut short keeps the target's linker lock, and its next dlopen hangs. */
+#define CANCEL_GRACE_MS 300
 #define PAGE 4096
 #define MAX_THREADS 512
 
@@ -74,6 +77,10 @@ struct thread {
 static char *g_err;
 static size_t g_errlen;
 static int g_unrestored;      /* a thread may be left with borrowed registers */
+static volatile sig_atomic_t *g_cancel;
+
+void inject_set_cancel(volatile sig_atomic_t *flag) { g_cancel = flag; }
+static int cancelled(void) { return g_cancel && *g_cancel; }
 
 static void fail(const char *fmt, ...) {
     if (!g_err || !g_errlen || g_err[0]) return;   /* keep the first, it is the cause */
@@ -232,15 +239,19 @@ static int remote_sym(pid_t pid, const char *path, const char *name, uint64_t *a
 
 /* ---- ptrace ---------------------------------------------------------------- */
 
-static int wait_stop(pid_t tid, long timeout_ms, int *st) {
+/* Once cancelled, a wait ends `grace` ms later at the latest; grace < 0: the cleanup's waits,
+ * which run to their (short) timeout whatever happens. */
+static int wait_stop(pid_t tid, long timeout_ms, int *st, long grace) {
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) {
         pid_t r = waitpid(tid, st, __WALL | WNOHANG);
         if (r == tid) return 0;
         if (r < 0 && errno != EINTR) return -1;
-        if (ms_since(&t0) >= timeout_ms) {
-            errno = ETIMEDOUT;
+        long el = ms_since(&t0);
+        if (grace >= 0 && cancelled() && el + grace < timeout_ms) timeout_ms = el + grace;
+        if (el >= timeout_ms) {
+            errno = grace >= 0 && cancelled() ? ECANCELED : ETIMEDOUT;
             return -1;
         }
         sleep_ms(1);
@@ -285,7 +296,7 @@ static int stop_all(pid_t pid, struct thread *th, int *n) {
     for (int i = 0; i < *n; i++) ptrace(PTRACE_INTERRUPT, th[i].tid, NULL, NULL);
     for (int i = 0; i < *n; i++) {
         int st;
-        if (wait_stop(th[i].tid, STOP_MS, &st) < 0) {
+        if (wait_stop(th[i].tid, STOP_MS, &st, 0) < 0) {
             if (errno == ECHILD) continue;          /* exited meanwhile */
             fail("thread %d did not stop: %s", (int)th[i].tid, strerror(errno));
             return -1;
@@ -305,7 +316,7 @@ static int restop(struct thread *t) {
     if (t->stopped) return 0;
     int st;
     ptrace(PTRACE_INTERRUPT, t->tid, NULL, NULL);
-    if (wait_stop(t->tid, 200, &st) < 0) return errno == ECHILD ? 1 : -1;
+    if (wait_stop(t->tid, 200, &st, -1) < 0) return errno == ECHILD ? 1 : -1;
     if (!WIFSTOPPED(st)) return 1;
     t->stopped = 1;
     return 0;
@@ -338,11 +349,13 @@ static int call(struct thread *t, uint64_t sp, uint64_t fn, const uint64_t *args
     t->stopped = 0;
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    long limit = CALL_MS;
     for (;;) {
         int st;
-        long left = CALL_MS - ms_since(&t0);
-        if (left <= 0 || wait_stop(t->tid, left, &st) < 0) {
-            fail("remote call did not return");
+        if (cancelled() && limit == CALL_MS) limit = ms_since(&t0) + CANCEL_GRACE_MS;
+        long left = (limit < CALL_MS ? limit : CALL_MS) - ms_since(&t0);
+        if (left <= 0 || wait_stop(t->tid, left, &st, CANCEL_GRACE_MS) < 0) {
+            fail(cancelled() ? "cancelled during a remote call" : "remote call did not return");
             goto out;
         }
         if (!WIFSTOPPED(st)) {
@@ -417,6 +430,10 @@ int inject_call(pid_t pid, const char *lib, const char *sym, const char *arg, in
             fail("process %d is gone", (int)pid);
             return -1;
         }
+        if (cancelled()) {
+            fail("cancelled");
+            return -1;
+        }
         if (ms_since(&t0) >= ready_ms) {
             fail("libc/libdl not mapped in %d", (int)pid);
             return -1;
@@ -443,6 +460,10 @@ int inject_call(pid_t pid, const char *lib, const char *sym, const char *arg, in
         resume_all(th, n);                              /* let it finish that load */
         n = 0;
         t = NULL;
+        if (cancelled()) {
+            fail("cancelled");
+            goto out;
+        }
         if (tries >= 100) {
             fail("the main thread stays in the linker");
             goto out;
@@ -487,7 +508,7 @@ int inject_call(pid_t pid, const char *lib, const char *sym, const char *arg, in
     *ret = (long)(int)x;                                /* the arm functions return int */
     rc = 0;
 out:
-    if (page && t && t->stopped) {
+    if (page && t && t->stopped && !cancelled()) {     /* cancelled: the 3 pages stay */
         uint64_t a_unmap[2] = {page, 3 * PAGE}, ignored;
         call(t, (t->saved.sp - 0x800) & ~(uint64_t)0xf, f_munmap, a_unmap, 2, &ignored);
     }

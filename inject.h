@@ -6,6 +6,7 @@
 #ifndef RVW_INJECT_H
 #define RVW_INJECT_H
 
+#include <signal.h>
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -27,5 +28,10 @@ int inject_maps_has(pid_t pid, const char *substr);
  * that did not return): the target is then in an unknown state. */
 int inject_call(pid_t pid, const char *lib, const char *sym, const char *arg, int ready_ms, long *ret,
                 char *err, size_t errlen);
+
+/* While *flag is set, inject_call() gives up early with -1 (or -2): a remote call that runs
+ * gets a few hundred ms to return, then every thread is stopped, gets its registers back and
+ * is detached as on any failure. NULL: no cancel. */
+void inject_set_cancel(volatile sig_atomic_t *flag);
 
 #endif
