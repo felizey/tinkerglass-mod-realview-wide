@@ -297,10 +297,14 @@ static int take_lock(void) {
     return fd;
 }
 
-/* The mod's library is in the UI while the mod is part of the running session. */
+/* The mod's library is in the UI while the mod is part of the running session. A UI process
+ * that had it keeps it, so only a new one needs its maps read. */
 static int ui_has_mod(void) {
+    static pid_t ok;
+    if (ok && inject_alive(ok, UI)) return 1;
     pid_t p = inject_find(UI);
-    return p ? has_any_lib(p) : 0;
+    ok = p && has_any_lib(p) ? p : 0;
+    return ok != 0;
 }
 
 int main(int argc, char **argv) {
@@ -389,8 +393,10 @@ int main(int argc, char **argv) {
     arm_display();
     set_crop(g_mode->crop);
 
+    /* Idle cost: the camera every 100 ms (a DJI restart has to be caught before its sensor
+     * probe), by its pid while it lives; the media server and the UI once a second. */
     int failures = 0, crashes = 0;
-    long fail_t0 = 0, ui_missing = 0, crash_t0 = 0;
+    long fail_t0 = 0, ui_missing = 0, crash_t0 = 0, slow_due = 0;
     pid_t written = -1;
     while (!stopping()) {
         if (g_cam != written) {                         /* for the next instance (handover) */
@@ -404,7 +410,7 @@ int main(int argc, char **argv) {
 
         /* DJI restarted the camera (its power scripts do): the new one is stock. */
         long seen = now_ms();
-        pid_t p = inject_find(CAMERA);
+        pid_t p = g_cam && inject_alive(g_cam, CAMERA) ? g_cam : inject_find(CAMERA);
         if (p != g_cam) {
             set_crop("off");
             /* A camera that dies soon after getting the mode is the mode's fault: twice in two
@@ -438,8 +444,10 @@ int main(int argc, char **argv) {
             }
             set_crop(g_mode->crop);
         }
+        if (now_ms() < slow_due) continue;
+        slow_due = now_ms() + 1000;
         /* The media server came back: it has lost the crop hook. */
-        pid_t m = inject_find(MEDIA);
+        pid_t m = g_media && inject_alive(g_media, MEDIA) ? g_media : inject_find(MEDIA);
         if (m && m != g_media) {
             sleep_ms(1000);
             arm_display();

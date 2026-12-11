@@ -13,6 +13,10 @@
  * kernel keeps no more); 0 if there is none. */
 pid_t inject_find(const char *comm);
 
+/* Whether `pid` is still a live process named `comm`: one read of its stat, where
+ * inject_find() reads every process's. */
+int inject_alive(pid_t pid, const char *comm);
+
 /* Whether a mapping of `pid` has `substr` in its path: 1 yes, 0 no, -1 process gone. */
 int inject_maps_has(pid_t pid, const char *substr);
 

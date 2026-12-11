@@ -129,6 +129,16 @@ pid_t inject_find(const char *comm) {
     return best;
 }
 
+int inject_alive(pid_t pid, const char *comm) {
+    char p[64], b[512];
+    snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
+    if (pid <= 0 || read_small(p, b, sizeof b) < 0) return 0;
+    const char *o = strchr(b, '('), *c = strrchr(b, ')');
+    if (!o || !c || c[1] != ' ' || c[2] == 'Z' || c[2] == 'X') return 0;
+    size_t n = (size_t)(c - o - 1);
+    return n == strnlen(comm, 15) && !strncmp(o + 1, comm, n);
+}
+
 int inject_maps_has(pid_t pid, const char *substr) {
     char p[64], line[512];
     snprintf(p, sizeof p, "/proc/%d/maps", (int)pid);
