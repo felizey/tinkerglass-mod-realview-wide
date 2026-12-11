@@ -33,11 +33,14 @@ static const tg_host *H;
 
 /* ---- the program ---------------------------------------------------------------------------- */
 
-static void start_program(const char *mode, const char *stamp) {
+/* 0 once the program runs, -1 if it could not be started. */
+static int start_program(const char *mode, const char *stamp) {
     char files[256], run[256], data[256], cfg[256], exe[300];
     if (H->path(TG_PATH_KIND_FILES, NULL, files, sizeof files) < 0 || H->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) < 0 ||
-        H->path(TG_PATH_KIND_DATA, NULL, data, sizeof data) < 0 || H->path(TG_PATH_KIND_CONFIG, NULL, cfg, sizeof cfg) < 0)
-        return;
+        H->path(TG_PATH_KIND_DATA, NULL, data, sizeof data) < 0 || H->path(TG_PATH_KIND_CONFIG, NULL, cfg, sizeof cfg) < 0) {
+        TG_LOG(H, TG_ERROR, "no paths for the program");
+        return -1;
+    }
     snprintf(exe, sizeof exe, "%s/bin/realview_wide", files);
 
     /* our environment minus LD_PRELOAD and TG_*, plus the program's TG_* (as core.menu does) */
@@ -45,7 +48,7 @@ static void start_program(const char *mode, const char *stamp) {
     int n = 0;
     while (environ[n]) n++;
     char **envp = calloc((size_t)n + 6, sizeof *envp);
-    if (!envp) return;
+    if (!envp) return -1;
     int k = 0;
     for (int i = 0; i < n; i++)
         if (strncmp(environ[i], "LD_PRELOAD=", 11) && strncmp(environ[i], "TG_", 3)) envp[k++] = environ[i];
@@ -68,7 +71,7 @@ static void start_program(const char *mode, const char *stamp) {
     if (pipe2(sp, O_CLOEXEC) < 0) {
         TG_LOG(H, TG_ERROR, "pipe: %s", strerror(errno));
         free(envp);
-        return;
+        return -1;
     }
     pid_t pid = fork();
     if (pid == 0) {
@@ -88,34 +91,39 @@ static void start_program(const char *mode, const char *stamp) {
         _exit(127);
     }
     close(sp[1]);
+    int rc = -1;
     if (pid > 0) {
         waitpid(pid, NULL, 0);
         int e = 0;
         ssize_t r;
         while ((r = read(sp[0], &e, sizeof e)) < 0 && errno == EINTR) {}
         if (r == (ssize_t)sizeof e) TG_LOG(H, TG_ERROR, "cannot start %s: %s", exe, strerror(e));
+        else rc = 0;
     } else {
         TG_LOG(H, TG_ERROR, "fork: %s", strerror(errno));
     }
     close(sp[0]);
     free(envp);
+    return rc;
 }
 
-static void apply(int changed) {
+/* -1 only when the program was needed and could not be started. */
+static int apply(int changed) {
     char mode[16] = "stock", stamp[24];
     H->cfg_get(NULL, "mode", mode, sizeof mode);
     struct timespec t;
     clock_gettime(CLOCK_BOOTTIME, &t);
     snprintf(stamp, sizeof stamp, "%lld", (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000);
-    if (!strcmp(mode, "stock") && !changed) return;   /* stock at start: nothing to undo */
+    if (!strcmp(mode, "stock") && !changed) return 0;   /* stock at start: nothing to undo */
     TG_LOG(H, TG_INFO, "mode %s", mode);
-    start_program(mode, stamp);
+    return start_program(mode, stamp);
 }
 
+/* A start that fails here fails the init: the session's health shows it, and the loader then
+ * passes this UI no setting changes. On a setting change a failure is only logged. */
 __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     H = host;
-    apply(0);
-    return 0;
+    return apply(0);
 }
 
 __attribute__((visibility("default"))) void tg_mod_changed(int what) {
