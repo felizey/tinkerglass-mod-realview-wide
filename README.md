@@ -16,7 +16,7 @@ lines per frame: 1628 of the sensor's 1944 rows with 2× binning.
 An earlier `full` mode (the whole readout, ~65° × 43°, shown smaller) is gone for now: in the
 full-screen Real View the camera did not survive it. A saved `full` reads as `stock`.
 
-Alpha. The mod loads code into two DJI processes with `ptrace`, which the goggles' policy
+Beta. The mod loads code into two DJI processes with `ptrace`, which the goggles' policy
 allows only because tinkerglass sessions run SELinux permissive.
 
 To stop the double tap from opening Real View, use core.display's setting (Settings > Display >

@@ -3,7 +3,7 @@
   "sdk": "^1.0.0",
   "id": "realview_wide",
   "name": "Real View wide",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "summary": "A wider Real View: the front cameras' full-width binned readout, cropped to the real image on the display.",
   "description": "Stock Real View shows the centre 1420 x 799 of the sensor window: about 39 x 22 degrees. Wide switches the sensor to its 2x2-binned full-width readout and crops the display to the real image: about 54 x 43 degrees at full size, centred, no flicker. The mod restarts the camera and loads its code into DJI's camera and media server, in memory only; stock comes back with the setting, when the mod stops, or with a power cycle. To stop the double tap from opening Real View, use Settings > Display > Double tap opens Real View.",
   "authors": [{ "name": "Zuim" }],
@@ -12,7 +12,7 @@
     "source": "https://github.com/tinkerglass-org/tinkerglass/tree/main/mods/realview_wide"
   },
   "platforms": { "zv902": "1.0.1600" },
-  "maturity": "alpha",
+  "maturity": "beta",
   "default": false,
   "capabilities": [
     "wider Real View",
