@@ -123,10 +123,12 @@ static int write_file(const char *path, const char *text) {
     return ok && rename(tmp, path) == 0 ? 0 : -1;
 }
 
-static void set_crop(const char *crop) {
+static int set_crop(const char *crop) {
     char text[400];
     snprintf(text, sizeof text, "crop = %s\nof = %s\nlog = %s\n", crop, g_mode->of, g_log);
-    if (write_file(g_disp_conf, text) < 0) logf_("cannot write %s: %s", g_disp_conf, strerror(errno));
+    if (write_file(g_disp_conf, text) == 0) return 0;
+    logf_("cannot write %s: %s", g_disp_conf, strerror(errno));
+    return -1;
 }
 
 static int prop_flag(const char *key) {
@@ -248,11 +250,24 @@ static int apply_camera(void) {
     return -1;
 }
 
-static void back_to_stock(const char *why) {
+/* One ctl.restart, not stop + start: init completes it even if we are killed right after
+ * (tgd allows 3 s after SIGTERM). 0 once the crop is off and no camera carries our library. */
+static int back_to_stock(const char *why) {
     logf_("back to stock: %s", why);
-    set_crop("off");
-    if (has_any_lib(inject_find(CAMERA))) restart_camera();
+    int rc = set_crop("off");
+    pid_t cam = inject_find(CAMERA);
+    if (has_any_lib(cam)) {
+        __system_property_set("ctl.restart", CAMERA);
+        int i;
+        for (i = 0; i < 40 && inject_find(CAMERA) == cam; i++) sleep_ms(50);
+        if (i == 40) {
+            logf_("camera: %d still runs our library after the restart request", (int)cam);
+            rc = -1;
+        }
+    }
     g_cam = 0;
+    if (rc < 0) logf_("stock is not fully restored");
+    return rc;
 }
 
 /* ---- the setting and the single instance ------------------------------------------------- */
@@ -351,10 +366,7 @@ int main(int argc, char **argv) {
     __system_property_get("ro.dji.build.version", build);
     logf_("mode %s (build %s)", g_mode->name, build);
 
-    if (!g_mode->camera) {
-        back_to_stock("the setting");
-        return 0;
-    }
+    if (!g_mode->camera) return back_to_stock("the setting") < 0;
     if (strcmp(build, BUILD_TESTED)) {
         logf_("the patches are for %s: staying stock", BUILD_TESTED);
         back_to_stock("other firmware");
