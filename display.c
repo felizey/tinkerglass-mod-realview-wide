@@ -346,11 +346,17 @@ __attribute__((visibility("default"))) int rvw_display_arm(const char *conf) {
         logf_("no duss_hal_display_plane_crop_set here: not arming");
         return -3;
     }
-    dl_iterate_phdr(hook_cb, &g_hooked);
+    if (!g_hooked) dl_iterate_phdr(hook_cb, &g_hooked);
     if (!g_hooked) logf_("%s is not loaded yet: hooking it when it is", SINK_LIB);
-    g_armed = 1;
+    /* without the watcher no later setting would reach the hook: not armed, try again */
     pthread_t t;
-    if (pthread_create(&t, NULL, conf_watch, NULL) == 0) pthread_detach(t);
+    int rc = pthread_create(&t, NULL, conf_watch, NULL);
+    if (rc != 0) {
+        logf_("cannot start the config watcher: %s", strerror(rc));
+        return -4;
+    }
+    pthread_detach(t);
+    g_armed = 1;
     logf_("armed (pid %d, %s)", (int)getpid(), g_conf);
     return 0;
 }
