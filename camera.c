@@ -624,7 +624,8 @@ static int patch_sensor_lib(void) {
     }
     logf_("camfov: %s patched: output_info %ux%u / %ux%u, link %u, %u mode word(s), %s",
           SENSOR_LIB, ow[0], oh[0], ow2[0], oh2[0], link, g_geom->n, g_geom->name);
-    if (g_geom->w != 1920 || g_geom->h != 814) patch_rx_code(c.base);
+    /* the receiver has to take the new geometry too, or the sensor must not be asked for it */
+    if ((g_geom->w != 1920 || g_geom->h != 814) && patch_rx_code(c.base) < 0) return -1;
     return 0;
 }
 
@@ -1411,7 +1412,8 @@ static void crop_trace(int fd, unsigned long req, const void *arg, const void *c
 
 static int camfov_ioctl(int fd, unsigned long req, void *arg) {
     if (g_on && g_croptrace) crop_trace(fd, req, arg, __builtin_return_address(0), 0, 0);
-    if (g_on && arg && req == I2C_RDWR_REQ && (g_expo > 0 || g_again >= 0 || g_fll > 0 || g_i2ctrace || g_ni2cset || g_ni2cafter)) i2c_write_hook(arg);
+    /* Sensor rewrites only once the receiver and its tables carry the same geometry. */
+    if (g_on && g_patched && !g_fail && arg && req == I2C_RDWR_REQ && (g_expo > 0 || g_again >= 0 || g_fll > 0 || g_i2ctrace || g_ni2cset || g_ni2cafter)) i2c_write_hook(arg);
     int fmt = g_on && arg && (req == SUBDEV_FMT_REQ || req == VDEV_FMT_REQ);
     int rewrote = 0;
     if (fmt && g_vioctl && (g_geom->w != 1920 || g_geom->h != 814)) {
@@ -1617,10 +1619,20 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
     patch_caminfo_if_loaded();
     if (g_res) hook_stream_configs();
     hook_vdev_format();
+    /* With the sensor library preloaded, everything the mode needs is in place now; the
+     * caller only learns this call's result, so a later failure must not hide behind it. */
+    if (!g_fail && g_preload && !(g_lumap && g_patched)) {
+        logf_("camfov: librcam %d, sensor %d after the arm call: leaving the camera stock", g_lumap, g_patched);
+        g_fail = 1;
+    }
     if (g_wait_ms > 0 && !g_fail && !(g_lumap && g_patched && (g_cinfo || !g_ports))) {
         pthread_t th;
-        if (pthread_create(&th, NULL, arm_watch, NULL) == 0) pthread_detach(th);
-        else logf_("camfov: cannot start the arming thread: %s", strerror(errno));
+        int rc = pthread_create(&th, NULL, arm_watch, NULL);
+        if (rc == 0) pthread_detach(th);
+        else {
+            logf_("camfov: cannot start the arming thread: %s", strerror(rc));
+            g_fail = 1;
+        }
     }
     return (g_fail ? -5 : 0);
 }
