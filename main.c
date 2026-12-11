@@ -142,23 +142,30 @@ static int has_any_lib(pid_t pid) { return pid > 0 && inject_maps_has(pid, LIB_N
 
 /* ---- the display crop -------------------------------------------------------------------- */
 
+/* Called even when our library is mapped there already: only rvw_display_arm()'s answer says
+ * the hook is armed (a second call just re-reads the file). Three tries per process: every
+ * try stops all of its threads. */
 static int arm_display(void) {
+    static pid_t failed;
+    static int tries;
     pid_t p = inject_find(MEDIA);
     if (!p) {
         logf_("display: no %s running", MEDIA);
         return -1;
     }
-    if (!has_lib(p)) {
-        char err[200];
-        long r = -1;
-        int rc = inject_call(p, g_lib, "rvw_display_arm", g_disp_conf, 3000, &r, err, sizeof err);
-        if (rc < 0 || r != 0) {
-            logf_("display: injecting into %s (%d) failed: %s (%ld)%s", MEDIA, (int)p, err[0] ? err : "arm", r,
-                  rc == -2 ? "; its registers were not restored" : "");
-            return -1;
-        }
-        logf_("display: armed in %s (%d)", MEDIA, (int)p);
+    if (p != failed) tries = 0;
+    if (tries >= 3) return -1;
+    char err[200];
+    long r = -1;
+    int rc = inject_call(p, g_lib, "rvw_display_arm", g_disp_conf, 3000, &r, err, sizeof err);
+    if (rc < 0 || r != 0) {
+        logf_("display: injecting into %s (%d) failed: %s (%ld)%s", MEDIA, (int)p, err[0] ? err : "arm", r,
+              rc == -2 ? "; its registers were not restored" : "");
+        failed = p;
+        if (++tries == 3) logf_("display: giving up on %s (%d): no crop", MEDIA, (int)p);
+        return -1;
     }
+    logf_("display: armed in %s (%d)", MEDIA, (int)p);
     g_media = p;
     return 0;
 }
