@@ -41,13 +41,14 @@
 #include <unistd.h>
 
 #include "inject.h"
+#include "tg_realview_wide_contract.h"
 
-#define CAMERA "dji_camera3"
-#define MEDIA "dji_media_server"
-#define UI "dji_glasses"
+#define CAMERA TG_REALVIEW_WIDE_CAMERA_PROCESS
+#define MEDIA TG_REALVIEW_WIDE_MEDIA_PROCESS
+#define UI TG_REALVIEW_WIDE_UI_PROCESS
 #define LIB_NAME "/realview_wide.so"
 /* camera.c's addresses and the sensor register values belong to this build. */
-#define BUILD_TESTED "10.00.67.17"
+#define BUILD_TESTED TG_REALVIEW_WIDE_BUILD_TESTED
 
 /* The sensor's 2x2-binned full-width readout (1296 x 814 of a 2592 x 1628 window), padded
  * into the stock 1920 x 814 frame; the register rewrites the stock mode table gets for it. */
@@ -276,7 +277,7 @@ static int back_to_stock(const char *why) {
  * everything as it is), then takes the lock. */
 static int take_lock(void) {
     char path[300];
-    snprintf(path, sizeof path, "%s/realview_wide.lock", g_run);
+    snprintf(path, sizeof path, "%s/%s", g_run, TG_REALVIEW_WIDE_LOCK_FILE);
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return -1;
     if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
@@ -314,9 +315,9 @@ int main(int argc, char **argv) {
         return 2;
     }
     snprintf(g_run, sizeof g_run, "%s", run);
-    snprintf(g_log, sizeof g_log, "%s/realview_wide.log", g_run);
-    snprintf(g_cam_conf, sizeof g_cam_conf, "%s/camera.conf", g_run);
-    snprintf(g_disp_conf, sizeof g_disp_conf, "%s/display.conf", g_run);
+    snprintf(g_log, sizeof g_log, "%s/%s", g_run, TG_REALVIEW_WIDE_LOG_FILE);
+    snprintf(g_cam_conf, sizeof g_cam_conf, "%s/%s", g_run, TG_REALVIEW_WIDE_CAMERA_CONF);
+    snprintf(g_disp_conf, sizeof g_disp_conf, "%s/%s", g_run, TG_REALVIEW_WIDE_DISPLAY_CONF);
 
     /* <files>/bin/realview_wide -> <files>/realview_wide.so */
     char exe[256];
@@ -369,7 +370,7 @@ int main(int argc, char **argv) {
     /* A camera that already runs this mode (a handover from the previous instance) stays, with
      * the time it got the mode: "<pid> <mode> <armed ms, CLOCK_MONOTONIC>". */
     char state[300], cur[96] = "", cur_mode[16] = "";
-    snprintf(state, sizeof state, "%s/applied", g_run);
+    snprintf(state, sizeof state, "%s/%s", g_run, TG_REALVIEW_WIDE_STATE_FILE);
     int sfd = open(state, O_RDONLY | O_CLOEXEC);
     if (sfd >= 0) {
         (void)!read(sfd, cur, sizeof cur - 1);

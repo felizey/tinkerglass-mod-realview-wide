@@ -75,3 +75,4 @@ or a power cycle undoes everything; nothing here touches a partition.
 | `display.c` | injected into `dji_media_server`: the Real View plane crop and its position |
 | `main.c` | the program: modes, restarts, injection, watching |
 | `inject.c` | minimal aarch64 ptrace injector: remote `dlopen` + one call |
+| `contract.json` | the program's run-dir file names, the processes it watches, the tested build |
