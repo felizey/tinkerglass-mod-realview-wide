@@ -7,8 +7,8 @@ This mod has one setting, **Real View**:
 | mode | what you see | field of view | size on the display |
 |---|---|---|---|
 | `stock` | DJI's view | ~39° × 22° | full |
-| `wide` | the sensor's full-width readout, minus the strip at the left edge the ISP crops away | ~54° × 43° | full (928 × 720 of the 1280 × 720 frame) |
-| `full` | the whole full-width readout | ~65° × 43° | smaller (852 × 542) |
+| `wide` | the sensor's full-width readout, minus the strip at the left edge the ISP crops away | ~54° × 43° | full height (928 × 720 of a 1280 × 720 PiP frame, 1392 × 1080 of a 1920 × 1080 full-screen one) |
+| `full` | the whole full-width readout | ~65° × 43° | smaller (852 × 542 in PiP); see *What can go wrong* for full screen |
 
 The angles are measured against the raw sensor frames (±2°). The picture is centred in both
 wide modes and has no flickering edge. The vertical field stops at 43° because the camera
@@ -48,6 +48,9 @@ bin/realview_wide (main.c)
 - **Centring (display.c).** The sink places each frame by its full size
   (`duss_hal_display_plane_blending_set`), so a crop would sit at the frame's left edge. The
   sink's blending call is hooked too and its x/y moved by half of what the crop takes away.
+- **PiP and full screen (display.c).** With a drone linked, Real View is a 1280 × 720 PiP; without
+  one, DJI uses its full-screen type ("virtual liveview") with 1920 × 1080 frames from the same
+  stream. The crop is given for the PiP frame and scaled to whatever frame the plane gets.
 - **`full`** additionally makes the liveview output 1280 × 542 (the frame's own aspect, with the
   matching stream configs and port records): the ISP then keeps the whole frame instead of its
   crop starting at x ≈ 236, and the real image is the left 852 × 542.
@@ -58,6 +61,9 @@ or a power cycle undoes everything; nothing here touches a partition.
 ## What can go wrong
 
 - Changing the mode restarts the camera: Real View goes black; leave and re-enter it.
+- `full` with the full-screen Real View (no drone linked): the camera ended about ten seconds
+  after Real View opened, twice, and the program went back to stock as designed. Not solved
+  yet; use `wide` there.
 - If the camera dies after the injection or the window is missed four times, the program puts
   the stock camera back; three failures within two minutes end it. A camera that ends within a
   minute of getting the mode, twice in two minutes, also ends it (stock). Its log is
