@@ -151,8 +151,10 @@ static int arm_display(void) {
     if (!has_lib(p)) {
         char err[200];
         long r = -1;
-        if (inject_call(p, g_lib, "rvw_display_arm", g_disp_conf, 3000, &r, err, sizeof err) < 0 || r != 0) {
-            logf_("display: injecting into %s (%d) failed: %s (%ld)", MEDIA, (int)p, err[0] ? err : "arm", r);
+        int rc = inject_call(p, g_lib, "rvw_display_arm", g_disp_conf, 3000, &r, err, sizeof err);
+        if (rc < 0 || r != 0) {
+            logf_("display: injecting into %s (%d) failed: %s (%ld)%s", MEDIA, (int)p, err[0] ? err : "arm", r,
+                  rc == -2 ? "; its registers were not restored" : "");
             return -1;
         }
         logf_("display: armed in %s (%d)", MEDIA, (int)p);
@@ -176,8 +178,10 @@ static int arm_camera(pid_t pid, long seen) {
     }
     char err[200];
     long r = -1;
-    if (inject_call(pid, g_lib, "camfov_arm", g_cam_conf, 2000, &r, err, sizeof err) < 0 || r != 0) {
-        logf_("camera: injecting into %d failed: %s (%ld)", (int)pid, err[0] ? err : "arm", r);
+    int rc = inject_call(pid, g_lib, "camfov_arm", g_cam_conf, 2000, &r, err, sizeof err);
+    if (rc < 0 || r != 0) {
+        logf_("camera: injecting into %d failed: %s (%ld)%s", (int)pid, err[0] ? err : "arm", r,
+              rc == -2 ? "; its registers were not restored" : "");
         return -1;
     }
     /* A patch that does not fit makes the camera abort within a few seconds. */

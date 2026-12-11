@@ -18,7 +18,9 @@ int inject_maps_has(pid_t pid, const char *substr);
 
 /* Stop every thread of `pid`, dlopen(lib, RTLD_NOW) in it, call sym(arg) and resume it.
  * Waits up to `ready_ms` for libc/libdl to be mapped (a process that was just started).
- * 0 on success with the function's return value in *ret; -1 with a message in err. */
+ * 0 on success with the function's return value in *ret; -1 with a message in err; -2 when,
+ * on top of that, a thread of the target could not be given its registers back (a remote call
+ * that did not return): the target is then in an unknown state. */
 int inject_call(pid_t pid, const char *lib, const char *sym, const char *arg, int ready_ms, long *ret,
                 char *err, size_t errlen);
 

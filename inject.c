@@ -66,12 +66,14 @@ struct regs {                 /* struct user_pt_regs */
 
 struct thread {
     pid_t tid;
-    int stopped;
+    int stopped;              /* in a ptrace stop right now */
+    int have_saved;           /* `saved` holds its registers from before we touched it */
     struct regs saved;
 };
 
 static char *g_err;
 static size_t g_errlen;
+static int g_unrestored;      /* a thread may be left with borrowed registers */
 
 static void fail(const char *fmt, ...) {
     if (!g_err || !g_errlen || g_err[0]) return;   /* keep the first, it is the cause */
@@ -261,6 +263,7 @@ static int stop_all(pid_t pid, struct thread *th, int *n) {
         if (ptrace(PTRACE_SEIZE, tid, NULL, NULL) == 0) {
             th[*n].tid = tid;
             th[*n].stopped = 0;
+            th[*n].have_saved = 0;
             (*n)++;
         } else if (errno != ESRCH) {             /* ESRCH: the thread just ended */
             fail("ptrace(SEIZE, %d): %s", (int)tid, strerror(errno));
@@ -281,20 +284,28 @@ static int stop_all(pid_t pid, struct thread *th, int *n) {
             fail("thread %d: no registers", (int)th[i].tid);
             return -1;
         }
-        th[i].stopped = 1;
+        th[i].stopped = th[i].have_saved = 1;
     }
+    return 0;
+}
+
+/* Stop a thread we let run (a remote call that did not come back): 0 once it is stopped,
+ * 1 if it is gone, -1 if it keeps running. */
+static int restop(struct thread *t) {
+    if (t->stopped) return 0;
+    int st;
+    ptrace(PTRACE_INTERRUPT, t->tid, NULL, NULL);
+    if (wait_stop(t->tid, 200, &st) < 0) return errno == ECHILD ? 1 : -1;
+    if (!WIFSTOPPED(st)) return 1;
+    t->stopped = 1;
     return 0;
 }
 
 static void resume_all(struct thread *th, int n) {
     for (int i = 0; i < n; i++) {
-        if (th[i].stopped) {
-            set_regs(th[i].tid, &th[i].saved);
-        } else {                                 /* DETACH needs a stopped tracee */
-            int st;
-            ptrace(PTRACE_INTERRUPT, th[i].tid, NULL, NULL);
-            wait_stop(th[i].tid, 200, &st);
-        }
+        /* DETACH needs a stopped tracee */
+        int r = restop(&th[i]);
+        if (th[i].have_saved && (r < 0 || (r == 0 && set_regs(th[i].tid, &th[i].saved) < 0))) g_unrestored = 1;
         ptrace(PTRACE_DETACH, th[i].tid, NULL, NULL);
         /* a thread that died while we traced it is ours to reap, or it stays a zombie */
         int st;
@@ -309,11 +320,12 @@ static int call(struct thread *t, uint64_t sp, uint64_t fn, const uint64_t *args
     r.sp = sp;
     r.x[30] = 0;
     for (int i = 0; i < 8; i++) r.x[i] = i < nargs ? args[i] : 0;
-    int rc = -1;
+    int rc = -1, back;
     if (set_regs(t->tid, &r) < 0 || ptrace(PTRACE_CONT, t->tid, NULL, NULL) < 0) {
         fail("start of a remote call: %s", strerror(errno));
         goto out;
     }
+    t->stopped = 0;
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) {
@@ -327,6 +339,7 @@ static int call(struct thread *t, uint64_t sp, uint64_t fn, const uint64_t *args
             fail("the target exited during a remote call");
             goto out;
         }
+        t->stopped = 1;
         struct regs cur;
         if (get_regs(t->tid, &cur) < 0) goto out;
         if (cur.pc == 0) {
@@ -339,11 +352,17 @@ static int call(struct thread *t, uint64_t sp, uint64_t fn, const uint64_t *args
             fail("remote call faulted (signal %d at %#llx)", sig, (unsigned long long)cur.pc);
             goto out;
         }
-        ptrace(PTRACE_CONT, t->tid, NULL, NULL);       /* unrelated stop: swallow it */
+        if (ptrace(PTRACE_CONT, t->tid, NULL, NULL) == 0) t->stopped = 0;   /* unrelated stop: swallow it */
     }
 out:
-    set_regs(t->tid, &t->saved);
-    return rc;
+    /* A call that timed out is abandoned where it is: the thread is stopped and gets its
+     * registers back, or the failure says so. */
+    back = restop(t);
+    if (back < 0 || (back == 0 && set_regs(t->tid, &t->saved) < 0)) {
+        g_unrestored = 1;
+        return -1;
+    }
+    return back == 0 ? rc : -1;
 }
 
 /* Is `pc` inside the dynamic linker? A dlopen() from there re-enters a linker that is in the
@@ -371,6 +390,7 @@ int inject_call(pid_t pid, const char *lib, const char *sym, const char *arg, in
                 char *err, size_t errlen) {
     g_err = err;
     g_errlen = errlen;
+    g_unrestored = 0;
     if (err && errlen) err[0] = 0;
     if (strlen(lib) >= PAGE || strlen(sym) >= PAGE || (arg && strlen(arg) >= PAGE)) {
         fail("argument too long");
@@ -457,11 +477,11 @@ int inject_call(pid_t pid, const char *lib, const char *sym, const char *arg, in
     *ret = (long)(int)x;                                /* the arm functions return int */
     rc = 0;
 out:
-    if (page && t) {
+    if (page && t && t->stopped) {
         uint64_t a_unmap[2] = {page, 3 * PAGE}, ignored;
         call(t, (t->saved.sp - 0x800) & ~(uint64_t)0xf, f_munmap, a_unmap, 2, &ignored);
     }
     if (memfd >= 0) close(memfd);
     resume_all(th, n);
-    return rc;
+    return g_unrestored ? -2 : rc;
 }
