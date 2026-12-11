@@ -77,6 +77,7 @@ static const struct mode *g_mode;
 static volatile sig_atomic_t g_term, g_handover, g_stop;   /* g_stop: either of them */
 static pid_t g_cam, g_media;          /* the processes that carry our library */
 static long g_cam_armed;              /* when g_cam got the mode (ms) */
+static int g_crop_failures;           /* the mode's crop is not published yet: tries so far */
 
 static void logf_(const char *fmt, ...) {
     char line[600];
@@ -257,7 +258,8 @@ static int apply_camera(void) {
  * (tgd allows 3 s after SIGTERM). 0 once the crop is off and no camera carries our library. */
 static int back_to_stock(const char *why) {
     logf_("back to stock: %s", why);
-    int rc = set_crop("off");
+    int rc;
+    for (int i = 0; (rc = set_crop("off")) < 0 && i < 2; i++) sleep_ms(50);
     pid_t cam = inject_find(CAMERA);
     if (has_any_lib(cam)) {
         __system_property_set("ctl.restart", CAMERA);
@@ -421,7 +423,7 @@ int main(int argc, char **argv) {
         }
     }
     arm_display();
-    set_crop(g_mode->crop);
+    g_crop_failures = set_crop(g_mode->crop) < 0;
 
     /* Idle cost: the camera every 100 ms (a DJI restart has to be caught before its sensor
      * probe), by its pid while it lives; the media server and the UI once a second. */
@@ -458,6 +460,7 @@ int main(int argc, char **argv) {
                 }
             }
             g_cam = 0;
+            g_crop_failures = 0;
             if (!p) continue;                           /* off for now: wait for it */
             logf_("camera: restarted by the firmware (%d)", (int)p);
             int ok = arm_camera(p, seen) == 0 || apply_camera() == 0;
@@ -472,10 +475,18 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
-            set_crop(g_mode->crop);
+            g_crop_failures = set_crop(g_mode->crop) < 0;
         }
         if (now_ms() < slow_due) continue;
         slow_due = now_ms() + 1000;
+        /* Without the crop the picture has a flickering band: a mode that cannot show it goes. */
+        if (g_crop_failures) {
+            if (set_crop(g_mode->crop) == 0) g_crop_failures = 0;
+            else if (++g_crop_failures >= 5) {
+                back_to_stock("cannot publish the crop");
+                break;
+            }
+        }
         /* The media server came back: it has lost the crop hook. */
         pid_t m = g_media && inject_alive(g_media, MEDIA) ? g_media : inject_find(MEDIA);
         if (m && m != g_media) {
