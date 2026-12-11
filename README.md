@@ -29,7 +29,7 @@ setting changes / UI starts      rvw.c (in dji_glasses) starts bin/realview_wide
 bin/realview_wide (main.c)
   ├─ dji_camera3: restart it, inject realview_wide.so ~600 ms after it starts,
   │    camfov_arm(camera.conf)       camera.c: sensor mode + tables, before the sensor probe
-  ├─ dji_media_server: inject realview_wide.so once,
+  ├─ dji_media_server: inject realview_wide.so,
   │    rvw_display_arm(display.conf) display.c: crop the Real View plane in hardware
   └─ stays: re-applies when DJI restarts either process, stock again when the
      setting says so, on SIGTERM, or when the UI runs without the mod
@@ -49,6 +49,12 @@ bin/realview_wide (main.c)
 - **Centring (display.c).** The sink places each frame by its full size
   (`duss_hal_display_plane_blending_set`), so a crop would sit at the frame's left edge. The
   sink's blending call is hooked too and its x/y moved by half of what the crop takes away.
+- **Why at UI start, not when Real View opens.** The camera service runs from boot, not only
+  while Real View is open, and probes the sensor once when it starts; a restart when Real View
+  opens would leave that view black until it is reopened. The display hook records the sink's
+  blending position when a Real View plane is set up, so an injection at that moment could miss
+  it and leave the picture off-centre. In `stock` nothing starts; in `wide` the program then
+  only watches: the camera's pid every 100 ms, the media server and the UI once a second.
 - **PiP and full screen (display.c).** With a drone linked, Real View is a 1280 × 720 PiP; without
   one, DJI uses its full-screen type ("virtual liveview") with 1920 × 1080 frames from the same
   stream. The crop is given for the PiP frame and scaled to whatever frame the plane gets.
