@@ -60,18 +60,42 @@ static void start_program(const char *mode) {
     envp[k++] = e_root;
     char *argv[] = {exe, (char *)mode, NULL};
 
+    /* The children report a failed fork or exec through the pipe; a successful exec closes it
+     * (close-on-exec), so an empty read means the program runs. */
+    int sp[2];
+    if (pipe2(sp, O_CLOEXEC) < 0) {
+        TG_LOG(H, TG_ERROR, "pipe: %s", strerror(errno));
+        free(envp);
+        return;
+    }
     pid_t pid = fork();
     if (pid == 0) {
         /* double fork: not our child, own session; only exec-safe calls */
-        if (fork() != 0) _exit(0);
-        setsid();
-        int nul = open("/dev/null", O_RDWR);
-        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
-        execve(exe, argv, envp);
+        close(sp[0]);
+        pid_t g = fork();
+        int e;
+        if (g > 0) _exit(0);
+        if (g == 0) {
+            setsid();
+            int nul = open("/dev/null", O_RDWR);
+            if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+            execve(exe, argv, envp);
+        }
+        e = errno;
+        (void)!write(sp[1], &e, sizeof e);
         _exit(127);
     }
-    if (pid > 0) waitpid(pid, NULL, 0);
-    else TG_LOG(H, TG_ERROR, "fork: %s", strerror(errno));
+    close(sp[1]);
+    if (pid > 0) {
+        waitpid(pid, NULL, 0);
+        int e = 0;
+        ssize_t r;
+        while ((r = read(sp[0], &e, sizeof e)) < 0 && errno == EINTR) {}
+        if (r == (ssize_t)sizeof e) TG_LOG(H, TG_ERROR, "cannot start %s: %s", exe, strerror(e));
+    } else {
+        TG_LOG(H, TG_ERROR, "fork: %s", strerror(errno));
+    }
+    close(sp[0]);
     free(envp);
 }
 
