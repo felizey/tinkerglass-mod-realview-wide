@@ -45,12 +45,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -168,14 +170,54 @@ static void read_conf(void) {
     }
 }
 
-/* The file is a few bytes: reading it once a second is cheaper than being clever. The
- * sink is normally loaded from the start; if not, it is hooked once it appears. */
+/* Whether the next events of `in` (waited for up to `ms`, -1: no limit) name the file `base`;
+ * -1 when the watch is gone. Every file the program and the halves write in the run folder
+ * (the log too) wakes this, but only display.conf, renamed into place, is read. */
+static int conf_event(int in, const char *base, int ms) {
+    struct pollfd p = {in, POLLIN, 0};
+    if (poll(&p, 1, ms) <= 0) return 0;
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    ssize_t n = read(in, buf, sizeof buf);
+    if (n <= 0) return n < 0 && errno == EINTR ? 0 : -1;
+    int hit = 0;
+    for (char *q = buf; q < buf + n;) {
+        const struct inotify_event *e = (const struct inotify_event *)q;
+        if (e->mask & IN_IGNORED) return -1;            /* the folder is gone */
+        if ((e->mask & IN_Q_OVERFLOW) || (e->len && !strcmp(e->name, base))) hit = 1;
+        q += sizeof *e + e->len;
+    }
+    return hit;
+}
+
+/* The file is re-read when it is replaced (inotify on its folder): no wakeups while nothing
+ * changes. The sink is normally loaded from the start; if not, it is looked for once a second
+ * until it is hooked. Without inotify (refused by policy), the file is read once a second. */
 static void *conf_watch(void *arg) {
     (void)arg;
-    for (;;) {
-        read_conf();
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s", g_conf);
+    char *slash = strrchr(dir, '/');
+    const char *base = slash ? slash + 1 : g_conf;
+    if (slash) *slash = 0;
+    int in = inotify_init1(IN_CLOEXEC);
+    if (in >= 0 && inotify_add_watch(in, slash ? dir : ".", IN_MOVED_TO | IN_CLOSE_WRITE | IN_CREATE) < 0) {
+        close(in);
+        in = -1;
+    }
+    if (in < 0) logf_("no inotify (%s): reading %s once a second", strerror(errno), base);
+    for (int changed = 1;;) {
+        if (changed) read_conf();
         if (!g_hooked) dl_iterate_phdr(hook_cb, &g_hooked);
-        sleep(1);
+        if (in < 0) {
+            sleep(1);
+            continue;
+        }
+        changed = conf_event(in, base, g_hooked ? -1 : 1000);
+        if (changed < 0) {
+            logf_("the watch on %s ended: reading %s once a second", dir, base);
+            close(in);
+            in = -1;
+        }
     }
     return NULL;
 }
