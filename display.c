@@ -8,7 +8,7 @@
  * &{u8 en; u32 x, y, w, h}) - and shows the crop pixel for pixel
  * (it cannot scale: the kernel answers "scale is not supported").
  *
- * The wide sensor modes deliver a frame whose right part is padding the ISP
+ * The wide sensor mode delivers a frame whose right part is padding the ISP
  * fills from its own line memory, which flickers. Cropping the plane to the
  * real image hides the padding. This file GOT-hooks
  * push_frame in the sink, learns (handle, plane) of each eye from the frames

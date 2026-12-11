@@ -176,7 +176,7 @@ static const struct mode_word MODE_1296X722[] = {
     {0x091e, 0x3ace8, 0x0a00, 0x0300},
 };
 
-/* The stock mode, unchanged: only the stream configs are touched (see g_lvh). */
+/* The stock mode, unchanged (the padded geometry's base: i2cset rewrites it in flight). */
 static const struct mode_word MODE_STOCK[] = {
     {0x004c, 0x3a628, 0x0100, 0x0100},
     {0x0008, 0x3a688, 0x0a04, 0x0a04},
@@ -289,8 +289,7 @@ static int g_lumap;                    /* librcam's mode structs are already pat
 static int g_fail;                     /* a patch did not match: leave the camera stock */
 static int g_res = 1;                  /* serve the stream-group configs at the wide geometry */
 static int g_timing = 1;               /* write llp/fll into librcam's mode struct (30 fps) */
-static int g_ports = 1;                /* patch the liveview port descriptors */
-static int g_lvh;                      /* liveview output height; 0 = leave the configs alone */
+static int g_ports = 1;                /* patch the sensor port records */
 static int g_fov = -1;                 /* "fov_ctrl" in the camera's default property tree; -1 = leave it */
 static int g_wait_ms;                  /* how long an injected arm keeps looking for the libraries */
 static int g_preload;                  /* map the sensor library ourselves, before the camera does */
@@ -369,12 +368,6 @@ static char *fov_text(const char *in, size_t len, size_t *out_len) {
     *out_len = len;
     return out;
 }
-
-/* The ISP crops the 1920 x 814 sensor frame to the aspect of its YUV output before it
- * scales it down, so the visible field is set by the *output* aspect and not by the
- * sensor: at 1280 x 720 it keeps a 1420 x 799 centre crop (measured, see the README).
- * Asking for 1280 x 542 instead - the sensor frame's own 2.36:1 - should make that crop
- * the full width, which is the whole point of this mod. */
 
 static void logf_(const char *fmt, ...) {
     if (!g_log_path[0]) return;
@@ -651,35 +644,25 @@ static int find_suffix(struct dl_phdr_info *info, size_t size, void *data) {
 }
 
 /* Port records: {u32 valid=1; u16 pad; u16 width; u16 height; u16 pad}, 42 copies in
- * librcam's .data and 42 in the cam-info plugin. Two sizes appear: the 1920x814
- * sensor output and the 1280x720 liveview output. They are the port geometry the
- * framework validates the stream against, so they follow the selected mode. */
+ * librcam's .data and 42 in the cam-info plugin. The 1920x814 ones are the sensor
+ * output's port geometry the framework validates the stream against, so they follow
+ * the selected mode. */
 #define CAMINFO_LIB "libdcam_cam_info_e3t_zv902.so"
-#define PORT_REC_SENSOR 0u
-#define PORT_REC_LV     1u
-static const uint8_t PORT_RECS[2][12] = {
-    {1, 0, 0, 0, 0, 0, 0x80, 0x07, 0x2e, 0x03, 0, 0},   /* 1920 x 814 */
-    {1, 0, 0, 0, 0, 0, 0x00, 0x05, 0xd0, 0x02, 0, 0},   /* 1280 x 720 */
-};
+static const uint8_t PORT_REC[12] = {1, 0, 0, 0, 0, 0, 0x80, 0x07, 0x2e, 0x03, 0, 0};   /* 1920 x 814 */
 
-struct port_scan { const char *suffix; unsigned seen[2], done[2]; int found; };
+struct port_scan { const char *suffix; unsigned seen, done; int found; };
 
 static void scan_segment(struct port_scan *s, uintptr_t start, size_t size) {
-    for (size_t o = 0; o + sizeof PORT_RECS[0] <= size; o += 2) {
-        for (unsigned k = 0; k < 2; k++) {
-            if (memcmp((const void *)(start + o), PORT_RECS[k], sizeof PORT_RECS[k])) continue;
-            uint16_t *w = (uint16_t *)(start + o + 6), *h = (uint16_t *)(start + o + 8);
-            uint16_t nw = k == PORT_REC_SENSOR ? (uint16_t)g_geom->w : 1280;
-            uint16_t nh = k == PORT_REC_SENSOR ? (uint16_t)g_geom->h : (uint16_t)g_lvh;
-            if (k == PORT_REC_LV && !g_lvh) break;          /* liveview height not requested */
-            if (k == PORT_REC_SENSOR && geom_padded()) break; /* the VI keeps 1920 x 814 */
-            if (*w == nw && *h == nh) { s->done[k]++; break; }   /* already patched */
-            if (k == PORT_REC_SENSOR ? (*w != 1920 || *h != 814) : (*w != 1280 || *h != 720)) break;
-            s->seen[k]++;
-            if (poke_mem((uintptr_t)w, &nw, sizeof nw) == 0 &&
-                poke_mem((uintptr_t)h, &nh, sizeof nh) == 0) s->done[k]++;
-            break;
-        }
+    if (geom_padded()) return;                          /* the VI keeps 1920 x 814 */
+    uint16_t nw = (uint16_t)g_geom->w, nh = (uint16_t)g_geom->h;
+    for (size_t o = 0; o + sizeof PORT_REC <= size; o += 2) {
+        if (memcmp((const void *)(start + o), PORT_REC, sizeof PORT_REC)) continue;
+        uint16_t *w = (uint16_t *)(start + o + 6), *h = (uint16_t *)(start + o + 8);
+        if (*w == nw && *h == nh) { s->done++; continue; }   /* already patched */
+        if (*w != 1920 || *h != 814) continue;
+        s->seen++;
+        if (poke_mem((uintptr_t)w, &nw, sizeof nw) == 0 &&
+            poke_mem((uintptr_t)h, &nh, sizeof nh) == 0) s->done++;
     }
 }
 
@@ -700,15 +683,11 @@ static int scan_ports_cb(struct dl_phdr_info *info, size_t size, void *data) {
 }
 
 static void patch_port_records(const char *suffix) {
-    struct port_scan s = {suffix, {0, 0}, {0, 0}, 0};
+    struct port_scan s = {suffix, 0, 0, 0};
     dl_iterate_phdr(scan_ports_cb, &s);
     if (!s.found) return;
-    if (s.seen[PORT_REC_SENSOR] || s.done[PORT_REC_SENSOR])
-        logf_("camfov: %s sensor port records %u/%u at %ux%u", suffix,
-              s.done[PORT_REC_SENSOR], s.seen[PORT_REC_SENSOR], g_geom->w, g_geom->h);
-    if (s.seen[PORT_REC_LV] || s.done[PORT_REC_LV])
-        logf_("camfov: %s liveview port records %u/%u at 1280x%d", suffix,
-              s.done[PORT_REC_LV], s.seen[PORT_REC_LV], g_lvh);
+    if (s.seen || s.done)
+        logf_("camfov: %s sensor port records %u/%u at %ux%u", suffix, s.done, s.seen, g_geom->w, g_geom->h);
 }
 
 /* librcam carries the 0x50-byte mode struct it hands to the sensor (two copies,
@@ -1012,18 +991,13 @@ static void *arm_watch(void *arg) {
  * REDUNDANT_LINE_ERR ("the height of image is larger than expected"). 29.97 gives a
  * VTS of ~2270, and the whole pipeline then paces itself at the sensor's frame rate. */
 static const char RES_STOCK[] = "res = 1920, 814";
-static const char RES_LV[]     = "res = 1280, 720";
 
-static void rewrite_line(char *out, size_t *o, const char *line, size_t len, size_t lead, size_t body, int lv) {
+static void rewrite_line(char *out, size_t *o, const char *line, size_t len, size_t lead, size_t body) {
     const char *p = line + lead;
     char buf[48];
     int n = -1;
     if (!geom_padded() && body == sizeof RES_STOCK - 1 && !memcmp(p, RES_STOCK, sizeof RES_STOCK - 1))
         n = snprintf(buf, sizeof buf, "res = %u, %u", g_geom->w, g_geom->h);
-    else if (lv && g_lvh && body == sizeof RES_LV - 1 && !memcmp(p, RES_LV, sizeof RES_LV - 1)) {
-        n = snprintf(buf, sizeof buf, "res = 1280, %d", g_lvh);
-        logf_("camfov: liveview res line -> 1280x%d", g_lvh);
-    }
     memcpy(out + *o, line, lead);
     *o += lead;
     if (n > 0) {
@@ -1068,19 +1042,13 @@ static char *wide_text(const char *path, size_t *out_len) {
     char *out = malloc(got + got / 4 + 64);
     if (!out) { free(in); return NULL; }
     size_t o = 0;
-    int lv_section = 0;                    /* inside a liveview/reprocess YUV section */
     for (size_t i = 0; i < got;) {
         size_t end = i;
         while (end < got && in[end] != '\n') end++;
         size_t len = end - i, lead = 0;
         while (lead < len && (in[i + lead] == ' ' || in[i + lead] == '\t')) lead++;
         size_t body = len - lead;
-        if (body > 2 && in[i + lead] == '[') {
-            /* the liveview YUV sections are the `:liveview` one and the `reprocess_lv*`
-             * ones; `video_encoded`/`nail_picked_yuv` keep their 16:9 size. */
-            lv_section = (strstr(in + i + lead, ":liveview") || strstr(in + i + lead, "reprocess_lv")) ? 1 : 0;
-        }
-        rewrite_line(out, &o, in + i, len, lead, body, lv_section);
+        rewrite_line(out, &o, in + i, len, lead, body);
         if (end < got) out[o++] = '\n';
         i = end + 1;
     }
@@ -1551,7 +1519,7 @@ static int camfov_ioctl(int fd, unsigned long req, void *arg) {
 
 /* The injector (inject.c) dlopen()s this library into the running camera and calls
  * camfov_arm() with a config file path. Keys, one `key = value` per line: geom, w, h,
- * res, timing, ports, lvh, fov, log, wait, preload, the sensor register rewrites
+ * res, timing, ports, fov, log, wait, preload, the sensor register rewrites
  * (i2cset, fll, padzero) and the diagnostics below. Anything not given keeps its
  * default. The mod's program writes this file for each mode (main.c). */
 static void trim(char **b, char **e) {
@@ -1589,7 +1557,6 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
             else if (!strcmp(k, "res")) g_res = strcmp(v, "0") != 0;
             else if (!strcmp(k, "timing")) g_timing = strcmp(v, "0") != 0;
             else if (!strcmp(k, "ports")) g_ports = strcmp(v, "0") != 0;
-            else if (!strcmp(k, "lvh")) g_lvh = atoi(v);
             else if (!strcmp(k, "fov")) g_fov = atoi(v);
             else if (!strcmp(k, "log")) snprintf(g_log_path, sizeof g_log_path, "%s", v);
             else if (!strcmp(k, "wait")) g_wait_ms = atoi(v);

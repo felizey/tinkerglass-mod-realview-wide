@@ -5,8 +5,7 @@
  *   stock  DJI's Real View: the centre 1420 x 799 of the stock sensor window, ~39 x 22 deg.
  *   wide   the sensor's 2x2-binned full-width readout; the ISP keeps its usual crop and
  *          the display shows the real part of it: 928 x 720, ~54 x 43 deg, full size.
- *   full   the same readout with a letterboxed liveview, so the ISP keeps the whole
- *          frame: 852 x 542 on the display, ~65 x 43 deg, smaller.
+ * Any other stored mode (the earlier `off` and `full`) reads as stock.
  *
  * Two DJI processes are involved, and both get our library (the mod's preload .so) by
  * injection (inject.c): dji_camera3 (camera.c, the sensor mode and its tables, only
@@ -16,7 +15,7 @@
  * cycle undoes everything.
  *
  * Started by the preload (rvw.c) when the UI starts and when the setting changes; one
- * instance at a time, the newest wins. While a wide mode is on it stays and re-applies
+ * instance at a time, the newest wins. While wide is on it stays and re-applies
  * the mode when DJI restarts either process. Back to stock: on the setting, on SIGTERM,
  * when the UI runs without the mod, or when the camera keeps failing.
  *
@@ -69,10 +68,7 @@ static const struct mode {
 } MODES[] = {
     {"stock", NULL, "off", ""},
     /* the ISP's own crop: the real image ends just before x = 944 of the 1280 x 720 output */
-    {"wide", SENSOR_WIDE "res = 0\nports = 0\nlvh = 0\n", "0,0,928,720", "1280x720"},
-    /* liveview 1280 x 542 (letterbox): the ISP scales the whole 1920 x 814 frame, the real
-     * 1296 columns become the left 852 */
-    {"full", SENSOR_WIDE "res = 1\nports = 1\nlvh = 542\n", "0,0,852,542", "1280x542"},
+    {"wide", SENSOR_WIDE "res = 0\nports = 0\n", "0,0,928,720", "1280x720"},
 };
 
 static char g_run[256], g_cfg[256], g_lib[300], g_log[300], g_cam_conf[300], g_disp_conf[300];
