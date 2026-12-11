@@ -54,7 +54,19 @@ bin/realview_wide (main.c)
   opens would leave that view black until it is reopened. The display hook records the sink's
   blending position when a Real View plane is set up, so an injection at that moment could miss
   it and leave the picture off-centre. In `stock` nothing starts; in `wide` the program then
-  only watches: the camera's pid every 100 ms, the media server and the UI once a second.
+  only waits (below).
+- **Waiting, not polling (main.c, display.c).** While nothing happens the mod does no periodic
+  work. The program has one thread per init state property (`init.svc.dji_camera3`,
+  `init.svc.dji_media_server`, `init.svc.dji_glasses`, from `contract.json`) asleep until init
+  changes it, and looks at the processes only then; a camera restart is seen as init starts it,
+  ahead of its sensor probe. Timed wakes remain only while something is pending: a crop file not
+  yet written (every second), a media server not yet armed (every second), a UI without the mod
+  (until its 15 s grace ends). The display half in `dji_media_server` waits on `display.conf`
+  with inotify (once a second only until the Real View sink is hooked, or where inotify is
+  refused). The modded UI is tgd's child, not an init service: its own restarts are not seen
+  through the property, but tgd stops the program at every session end, and a new UI starts a
+  new instance. **This event-driven version was written without a device test**; the
+  `init.svc.dji_media_server` name in particular is not confirmed on hardware.
 - **PiP and full screen (display.c).** With a drone linked, Real View is a 1280 × 720 PiP; without
   one, DJI uses its full-screen type ("virtual liveview") with 1920 × 1080 frames from the same
   stream. The crop is given for the PiP frame and scaled to whatever frame the plane gets.
@@ -71,6 +83,11 @@ or a power cycle undoes everything; nothing here touches a partition.
   `run/realview_wide/realview_wide.log` (the camera and display halves log there too).
 - If DJI restarts the camera (its power scripts do), the crop is switched off at once and the
   mode re-applied to the new process.
+- If `display.conf` cannot be written, the crop is retried every second; five failures in a row
+  put the stock camera back.
+- If a mode change is still on its way while a newer one starts, the older request is ignored.
+- On `tg stop` (SIGTERM) the program switches the crop off and asks init to restart the camera
+  first; an injection in progress is cut short, so this fits in the 3 s tgd allows.
 
 ## Files
 
