@@ -9,7 +9,7 @@
   "authors": [{ "name": "Zuim" }],
   "license": "AGPL-3.0-or-later",
   "links": {
-    "source": "https://github.com/tinkerglass-org/tinkerglass/tree/main/mods/realview_wide"
+    "source": "https://github.com/tinkerglass-org/tinkerglass-mod-realview-wide"
   },
   "platforms": { "zv902": "1.0.1600" },
   "maturity": "beta",
