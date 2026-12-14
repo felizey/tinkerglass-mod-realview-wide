@@ -12,7 +12,7 @@
     "source": "https://github.com/tinkerglass-org/tinkerglass-mod-realview-wide"
   },
   "platforms": { "zv902": "1.0.1600" },
-  "maturity": "beta",
+  "maturity": "alpha",
   "default": false,
   "capabilities": [
     "wider Real View",
