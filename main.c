@@ -350,10 +350,9 @@ static int check_camera(void) {
  * property change wakes, until it appears. */
 static void *watch_prop(void *name) {
     const prop_info *pi;
-    uint32_t s = __system_property_area_serial();
+    uint32_t s = 0;
     while (!(pi = __system_property_find(name))) __system_property_wait(NULL, s, &s, NULL);
-    s = __system_property_serial(pi);
-    wake();                                             /* a change before this one: look now */
+    s = 0;                                              /* 0 fetches the current serial and wakes once */
     for (;;)
         if (__system_property_wait(pi, s, &s, NULL)) wake();
     return NULL;
