@@ -49,6 +49,11 @@ bin/realview_wide (main.c)
 - **Centring (display.c).** The sink places each frame by its full size
   (`duss_hal_display_plane_blending_set`), so a crop would sit at the frame's left edge. The
   sink's blending call is hooked too and its x/y moved by half of what the crop takes away.
+- **Keeping the drone picture intact.** The media service can reuse the same sink and plane for
+  the drone feed after a restart or after closing Real View. The UI reports whether Real View is
+  open and which presentation it is showing. The crop applies only to matching front-camera
+  frames once the sink's original position is known. When the plane switches back to the drone
+  feed, the display hook removes its crop and restores the saved position.
 - **Why at UI start, not when Real View opens.** The camera service runs from boot, not only
   while Real View is open, and probes the sensor once when it starts; a restart when Real View
   opens would leave that view black until it is reopened. The display hook records the sink's
@@ -61,7 +66,7 @@ bin/realview_wide (main.c)
   changes it, and looks at the processes only then; a camera restart is seen as init starts it,
   ahead of its sensor probe. Timed wakes remain only while something is pending: a crop file not
   yet written (every second), a media server not yet armed (every second), a UI without the mod
-  (until its 15 s grace ends). The display half in `dji_media_server` waits on `display.conf`
+  (until its 15 s grace ends). The display half in `dji_media_server` waits on `display.conf` and `view.state`
   with inotify (once a second only until the Real View sink is hooked, or where inotify is
   refused). The modded UI is tgd's child, not an init service: its own restarts are not seen
   through the property, but tgd stops the program at every session end, and a new UI starts a
@@ -96,6 +101,17 @@ or a power cycle undoes everything; nothing here touches a partition.
 | `rvw.c` | preload in `dji_glasses`: starts the program at UI start and on a setting change |
 | `camera.c` | injected into `dji_camera3`: sensor tables, register list, port records, stream configs (plus diagnostic options for research) |
 | `display.c` | injected into `dji_media_server`: the Real View plane crop and its position |
+| `view_state.c` | publishes the current Real View presentation from the goggles' UI |
 | `main.c` | the program: modes, restarts, injection, watching |
 | `inject.c` | minimal aarch64 ptrace injector: remote `dlopen` + one call |
 | `contract.json` | the program's run-dir file names, the processes it watches, the tested build |
+
+## Display regression test
+
+On Linux, set `TINKERGLASS_DIR` to a Tinkerglass checkout, then run:
+
+```sh
+cc -Wall -Wextra -Werror -I"$TINKERGLASS_DIR/device/sdk" \
+  test/display_gate.c -ldl -pthread -o /tmp/realview-display-gate
+/tmp/realview-display-gate
+```
