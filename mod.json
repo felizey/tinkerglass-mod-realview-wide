@@ -21,7 +21,7 @@
   ],
   "build": {
     "preload": {
-      "src": ["rvw.c", "camera.c", "display.c"],
+      "src": ["rvw.c", "camera.c", "display.c", "view_state.c"],
       "cflags": ["-U_FORTIFY_SOURCE"]
     },
     "bins": {
