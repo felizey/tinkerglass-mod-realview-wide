@@ -52,7 +52,6 @@ static void *publish_view(void *arg) {
     return NULL;
 }
 
-int rvw_view_start(const tg_host *host);
 int rvw_view_start(const tg_host *host) {
     char run[256], text[160];
     if (host->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) <= 0 ||

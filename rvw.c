@@ -26,11 +26,11 @@
 
 #include "tg.h"
 #include "tg_contract.h"
+#include "view_state.h"
 
 TG_MOD("realview_wide");
 
 static const tg_host *H;
-int rvw_view_start(const tg_host *host);
 
 /* ---- the program ---------------------------------------------------------------------------- */
 
