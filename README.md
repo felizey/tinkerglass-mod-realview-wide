@@ -66,11 +66,11 @@ bin/realview_wide (main.c)
   changes it, and looks at the processes only then; a camera restart is seen as init starts it,
   ahead of its sensor probe. Timed wakes remain only while something is pending: a crop file not
   yet written (every second), a media server not yet armed (every second), a UI without the mod
-  (until its 15 s grace ends). The display half in `dji_media_server` waits on `display.conf` and `view.state`
-  with inotify (once a second only until the Real View sink is hooked, or where inotify is
-  refused). The modded UI is tgd's child, not an init service: its own restarts are not seen
-  through the property, but tgd stops the program at every session end, and a new UI starts a
-  new instance. **This event-driven version was written without a device test**; the
+  (until its 15 s grace ends). The display half in `dji_media_server` waits on `display.conf`
+  and `view.state` with inotify (once a second only until the Real View sink is hooked, or where
+  inotify is refused). The modded UI is tgd's child, not an init service: its own restarts are
+  not seen through the property, but tgd stops the program at every session end, and a new UI
+  starts a new instance. **This event-driven version was written without a device test**; the
   `init.svc.dji_media_server` name in particular is not confirmed on hardware.
 - **PiP and full screen (display.c).** With a drone linked, Real View is a 1280 × 720 PiP; without
   one, DJI uses its full-screen type ("virtual liveview") with 1920 × 1080 frames from the same
@@ -111,7 +111,7 @@ or a power cycle undoes everything; nothing here touches a partition.
 On Linux, set `TINKERGLASS_DIR` to a Tinkerglass checkout, then run:
 
 ```sh
-cc -Wall -Wextra -Werror -I"$TINKERGLASS_DIR/device/sdk" \
+cc -Wall -Wextra -Werror -I"$TINKERGLASS_DIR/device/sdk" -I gen \
   test/display_gate.c -ldl -pthread -o /tmp/realview-display-gate
 /tmp/realview-display-gate
 ```

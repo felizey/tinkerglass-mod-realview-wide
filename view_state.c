@@ -7,6 +7,7 @@
 #include <sys/eventfd.h>
 
 #include "tg.h"
+#include "tg_realview_wide_contract.h"
 #include "tg_status.h"
 #include "view_state.h"
 
@@ -55,7 +56,8 @@ int rvw_view_start(const tg_host *host);
 int rvw_view_start(const tg_host *host) {
     char run[256], text[160];
     if (host->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) <= 0 ||
-        snprintf(state_path, sizeof state_path, "%s/" RVW_VIEW_STATE_FILE, run) >= (int)sizeof state_path)
+        snprintf(state_path, sizeof state_path, "%s/" TG_REALVIEW_WIDE_VIEW_STATE_FILE, run) >=
+            (int)sizeof state_path)
         return -1;
     int n = tg_status_self(text, sizeof text);
     if (n < 0 || (size_t)n >= sizeof text) return -1;

@@ -5,8 +5,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define RVW_VIEW_STATE_FILE "view.state"
-
 enum rvw_view { RVW_OFF, RVW_PIP, RVW_FULL };
 
 /* The stock sink also carries the drone's picture. Its frames must never

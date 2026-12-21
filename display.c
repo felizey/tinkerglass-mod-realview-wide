@@ -57,6 +57,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tg_realview_wide_contract.h"
 #include "tg_status.h"
 #include "view_state.h"
 
@@ -208,7 +209,7 @@ static int conf_event(int in, const char *base, int ms) {
         const struct inotify_event *e = (const struct inotify_event *)q;
         if (e->mask & IN_IGNORED) return -1;            /* the folder is gone */
         if ((e->mask & IN_Q_OVERFLOW) ||
-            (e->len && (!strcmp(e->name, base) || !strcmp(e->name, RVW_VIEW_STATE_FILE)))) hit = 1;
+            (e->len && (!strcmp(e->name, base) || !strcmp(e->name, TG_REALVIEW_WIDE_VIEW_STATE_FILE)))) hit = 1;
         q += sizeof *e + e->len;
     }
     return hit;
@@ -419,7 +420,7 @@ __attribute__((visibility("default"))) int rvw_display_arm(const char *conf) {
     }
     snprintf(g_conf, sizeof g_conf, "%s", conf);
     const char *base = strrchr(g_conf, '/');
-    if (!base || snprintf(g_view_path, sizeof g_view_path, "%.*s/" RVW_VIEW_STATE_FILE,
+    if (!base || snprintf(g_view_path, sizeof g_view_path, "%.*s/" TG_REALVIEW_WIDE_VIEW_STATE_FILE,
                           (int)(base - g_conf), g_conf) >= (int)sizeof g_view_path)
         return -2;
     read_conf();
