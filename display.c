@@ -313,14 +313,13 @@ static int hook_push(void *h, uint8_t plane, void *frame) {
     int apply = 0, resumed = 0;
     struct blend_arg b, base;
     if (i >= 0) {
-        uint32_t fw0 = g_planes[i].fw, fh0 = g_planes[i].fh;
         if (frame) {                              /* duss_frame_buffer: width +0x38, height +0x3c */
             g_planes[i].fw = *(const uint32_t *)((const uint8_t *)frame + 0x38);
             g_planes[i].fh = *(const uint32_t *)((const uint8_t *)frame + 0x3c);
         }
-        /* a new frame size (PiP or full screen) needs its own crop */
-        resumed = (g_planes[i].last_ms && t - g_planes[i].last_ms > 150) ||
-                  (frame && c.en && fw0 && (g_planes[i].fw != fw0 || g_planes[i].fh != fh0));
+        /* a pause in frames re-applies the crop; a new frame size (PiP or full screen)
+         * changes crop_for(), which the comparison with `applied` catches */
+        resumed = g_planes[i].last_ms && t - g_planes[i].last_ms > 150;
         c = crop_for(i);
         if (memcmp(&c, &g_planes[i].applied, sizeof c) || resumed || g_planes[i].gen != gen) {
             apply = g_planes[i].have_blend && (c.en || g_planes[i].applied.en) &&
