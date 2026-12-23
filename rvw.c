@@ -15,6 +15,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -28,7 +29,6 @@
 
 #include "tg.h"
 #include "tg_contract.h"
-#include "tg_sym.h"
 
 TG_MOD("realview_wide");
 
@@ -143,7 +143,7 @@ __attribute__((visibility("default")))
 long _ZN10VstManager16pushVstStateToEWE20LIVEVIEW_VST_STATE_t19VST_SWITCH_RESULT_E(
     void *self, int state, int result) {
     static long (*real)(void *, int, int);
-    if (!real) real = (long (*)(void *, int, int))tg_sym_next(__func__, NULL);
+    if (!real) real = (long (*)(void *, int, int))dlsym(RTLD_NEXT, __func__);
     long rc = real ? real(self, state, result) : 0;
     bool open = state == STATE_ON || result == RESULT_SWITCHING;
     atomic_store(&g_open, open);
