@@ -564,7 +564,8 @@ int main(int argc, char **argv) {
     if (!runs) set_display("off", g_swap);
     /* before the camera goes away (display.c, hook_channel), and not while a new one sends its
      * first frames: stopping the media server's threads then has crashed it */
-    while (arm_display() < 0 && g_disp_tries && !display_given_up(g_disp_failed)) {}
+    while (arm_display() < 0 && !stopping() && g_disp_tries && !display_given_up(g_disp_failed) &&
+           inject_alive(g_disp_failed, MEDIA)) {}       /* gone: the loop below arms the next one */
     if (!g_mode->camera) {
         back_to_stock("the camera");
     } else if (runs) {
