@@ -79,8 +79,10 @@ bin/realview_wide (main.c)
   when it takes the plane, and crop and position are put back before it gives the plane up.
 - **The swap (display.c).** The camera picture is scaled down by DJI's own scaler (GDC), whose
   output size is set when the view opens, and its plane goes above the one with the drone's
-  picture. That picture is projected into four corner points kept in DJI's projector object; the
-  swap replaces them with the screen's corners.
+  picture. DJI's projector draws that picture small into an RGB frame; the swap copies it whole
+  with the 2D engine instead, as the NV12 video it is. DJI's RGB is video range (16–235) shown as
+  full range: black turns grey and white dull, which shows at full size. The display converts an
+  NV12 plane correctly.
 - **Why at UI start, not when Real View opens.** The camera service runs from boot, not only
   while Real View is open, and probes the sensor once when it starts; a restart when Real View
   opens would leave that view black until it is reopened. The display hooks

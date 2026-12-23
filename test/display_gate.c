@@ -7,13 +7,16 @@ static unsigned crops, blends, scaler_w, scaler_h;
 static bool reject_crop;
 static struct crop_arg crop;
 static struct blend_arg blend;
+static unsigned projected, draws;
+static struct draw_arg drawn;
 
 static int fake_acquire(void *h, int type, uint8_t *plane) { (void)h; *plane = type == 1 ? 4 : 5; return 0; }
 static int fake_release(void *h, uint8_t plane) { (void)h; (void)plane; return 0; }
-static int fake_push(void *h, uint8_t plane, void *f) { (void)h; (void)plane; (void)f; return 0; }
+static int fake_push(void *h, uint8_t plane, struct frame *f) { (void)h; (void)plane; (void)f; return 0; }
 static int refuse(void *self, int type) { (void)self; (void)type; return -1001; }
 static int fake_scaler(void *self, unsigned w, unsigned h) { (void)self; scaler_w = w; scaler_h = h; return 0; }
-static unsigned fake_project(void *self, void *in, void *out) { (void)self; (void)in; (void)out; return 0; }
+static unsigned fake_project(void *self, void *in, void *out) { (void)self; (void)in; (void)out; projected++; return 0; }
+static int fake_draw(void *instance, struct draw_arg *a) { (void)instance; drawn = *a; draws++; return 0; }
 
 static int fake_crop(void *h, uint8_t plane, struct crop_arg *arg) {
     (void)h;
@@ -44,11 +47,22 @@ static void open_sink(struct sink *s, void *h, int type, bool smoother) {
     assert(hook_blend(h, s->b[SINK_PLANE_AT], &base) == 0);
 }
 
+static void push(struct sink *s, struct frame *f) {
+    assert(hook_push(*(void **)(s->b + SINK_HANDLE_AT), s->b[SINK_PLANE_AT], f) == 0);
+}
+
 static void frame(struct sink *s, uint32_t w, uint32_t h) {
-    uint32_t data[16] = {0};
-    data[0x38 / 4] = w;
-    data[0x3c / 4] = h;
-    assert(hook_push(*(void **)(s->b + SINK_HANDLE_AT), s->b[SINK_PLANE_AT], data) == 0);
+    struct frame f = {.format = PIXFMT_NV12, .w = w, .h = h};
+    push(s, &f);
+}
+
+/* An OMX buffer as far as display.c looks into it. */
+struct buffer { _Alignas(8) uint8_t b[0x40]; };
+
+static struct buffer buffer_of(struct frame *f) {
+    struct buffer b = {0};
+    memcpy(b.b + OMX_FRAME_AT, &f, sizeof f);
+    return b;
 }
 
 static void close_sink(struct sink *s) {
@@ -63,6 +77,8 @@ int main(void) {
     real_blend = fake_blend;
     real_scaler = fake_scaler;
     real_project = fake_project;
+    draw_2d = fake_draw;
+    g_2d = &draws;
     static struct sink drone, gui, view, eye[2];
     int h1, h2, handles[20];
     g_want = (struct crop_arg){.en = 1, .w = 928, .h = 720};
@@ -74,7 +90,8 @@ int main(void) {
     open_sink(&gui, &h2, 6, false);
     frame(&drone, 1440, 1080);
     frame(&drone, 1920, 1080);
-    frame(&gui, 1920, 1080);
+    struct frame argb = {.format = 0x4e2f, .w = 1920, .h = 1080, .planes = {7680}, .n_planes = 1};
+    push(&gui, &argb);
     close_sink(&drone);
     assert(crops == 0 && blends == 2);
 
@@ -112,11 +129,12 @@ int main(void) {
     close_sink(&eye[1]);
     assert(crops == 4);
 
-    /* Swapped: small, in the corner, above the UI plane; the drone's quad fills the view. The
-     * setting counts when the view opens; the drone's sink closing late does not end it. */
-    static _Alignas(8) uint8_t projector[0x400];
-    float *quad = (float *)(projector + PROJ_QUAD_AT);
-    memcpy(projector + PROJ_QUAD_INIT_AT, QUAD_DJI, sizeof QUAD_DJI);
+    /* Swapped: small, in the corner, above the UI plane; the drone's picture is copied
+     * whole, as video, and the UI plane made opaque for it. The setting counts when the view
+     * opens; the drone's sink closing late does not end it. */
+    struct frame nv12 = {.format = PIXFMT_NV12, .w = 1920, .h = 1080, .planes = {2048}, .n_planes = 2};
+    struct frame other = argb;
+    struct buffer in = buffer_of(&nv12), out = buffer_of(&argb), out2 = buffer_of(&other);
     open_sink(&drone, &h2, 1, true);
     g_want_swap = true;
     hook_scaler(NULL, 1920, 1080);
@@ -125,22 +143,32 @@ int main(void) {
     open_sink(&view, &h1, 1, false);
     frame(&view, INSET_W, INSET_H);
     assert(crop.en && crop.w == 464 && crop.h == 360 && blend.x == INSET_X && blend.order == ORDER_ABOVE_UI);
-    hook_project(projector, NULL, NULL);
-    assert(!memcmp(quad, QUAD_FULL, sizeof QUAD_FULL));
+    assert(hook_project(NULL, &in, &out) == 0 && draws == 1 && projected == 0);
+    assert(drawn.src == &nv12 && drawn.dst == &argb && drawn.w == 1920 && drawn.h == 1080);
+    assert(argb.format == PIXFMT_NV12 && argb.planes[0] == 2048 && argb.n_planes == 2);
     g_want_swap = false;
     frame(&view, INSET_W, INSET_H);
     assert(blend.order == ORDER_ABOVE_UI);
+    push(&gui, &argb);
+    assert(blend.en_alpha && blend.alpha == 255 && blend.order == 0);
     close_sink(&view);
     assert(!crop.en && blend.order == 0);
+    /* the UI plane goes later: a copied frame is copied again, the others are DJI's */
+    hook_project(NULL, &in, &out);
+    assert(draws == 2 && projected == 0);
+    hook_project(NULL, &in, &out2);
+    assert(draws == 2 && projected == 1 && other.format == 0x4e2f);
+    push(&gui, &other);
+    assert(!blend.en_alpha);
     hook_scaler(NULL, 1920, 1080);
     assert(scaler_w == 1920 && scaler_h == 1080);
-    hook_project(projector, NULL, NULL);
-    assert(!memcmp(quad, QUAD_DJI, sizeof QUAD_DJI));
 
-    /* A projector of another build is left alone. */
-    memset(projector, 0, sizeof projector);
-    hook_project(projector, NULL, NULL);
-    assert(quad[0] == 0);
+    /* Without the 2D engine the view opens as DJI's. */
+    g_2d = NULL;
+    g_want_swap = true;
+    hook_scaler(NULL, 1920, 1080);
+    assert(scaler_w == 1920 && !g_swapped);
+    g_want_swap = false;
 
     /* A refused crop leaves the position alone too, and is tried again. */
     open_sink(&view, &h1, 1, false);

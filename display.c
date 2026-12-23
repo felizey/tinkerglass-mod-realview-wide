@@ -16,8 +16,9 @@
  * Swap (PiP only). The drone's picture fills the view and the cameras are the small one:
  *   - VirtualBackVST::setScalerOutput, called when the view opens: a smaller GDC output;
  *   - the camera plane goes to the corner, above the UI plane;
- *   - DspProjector::projectViewFrame draws the drone's picture into the quad of four corners
- *     kept in the object: a full-screen quad instead of DJI's corner one.
+ *   - DspProjector::projectViewFrame, which draws the drone's picture small into an RGB frame,
+ *     is replaced by a plain copy (2D engine). The copy stays NV12: DJI's RGB is video range
+ *     shown as full range, which looks faded, and the display only converts YUV planes right.
  * The setting is read when the view opens and stays until it closes.
  *
  * The same sink class and plane also show the drone's normal picture, other mods use the
@@ -53,6 +54,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,16 +81,34 @@
 /* DJI's camera plane is 0, its UI plane with the drone's picture 1 */
 #define ORDER_ABOVE_UI 2
 
-/* dji::DspProjector: the quad as set up and the one drawn, four corners {x, y, z} from the top
- * left, counterclockwise. The projection (10 degrees high, a fixed rotation that puts DJI's
- * quad in the corner) is compiled in; QUAD_FULL is what it maps to the screen's corners. */
-#define PROJ_QUAD_INIT_AT 0x348
-#define PROJ_QUAD_AT 0x39c
-typedef float corners_t[12];
-static const corners_t QUAD_DJI = {-80, -45, -1469.578125f, -80, 45, -1469.578125f,
-                                80, 45, -1469.578125f, 80, -45, -1469.578125f};
-static const corners_t QUAD_FULL = {-80.578f, -43.112f, -1489.994f, -81.340f, 213.604f, -1475.192f,
-                                 373.525f, 212.326f, -1429.626f, 374.286f, -44.389f, -1444.429f};
+/* duss_frame_buffer */
+#define PIXFMT_NV12 2
+struct frame {
+    uint8_t pad0[0x28];
+    int32_t format;
+    uint8_t pad1[0xc];
+    uint32_t w, h;
+    int32_t planes[28];
+    int32_t n_planes;
+};
+#define OMX_FRAME_AT 0x28               /* OMX_BUFFERHEADERTYPE.pPlatformPrivate */
+#define OMX_ERROR_HARDWARE 0x80001009u
+
+/* duss_hal_2d_draw's argument: one source onto a window of the target */
+struct draw_arg {
+    uint8_t pad0[5], blocking, pad1[0x32];
+    struct frame *src;
+    uint8_t pad2[0x3c];
+    uint32_t x, y, w, h;
+    int32_t format;
+    uint8_t pad3[0x28], n_src, pad4[7];
+    struct frame *dst;
+    uint8_t pad5[0x10];
+};
+_Static_assert(offsetof(struct frame, n_planes) == 0xb0, "duss_frame_buffer");
+_Static_assert(offsetof(struct draw_arg, w) == 0x84 && offsetof(struct draw_arg, n_src) == 0xb8 &&
+               sizeof(struct draw_arg) == 0xd8, "2d draw");
+#define HAL_ALREADY_OPEN (-0x3ec)       /* the device handle is valid all the same */
 
 /* the HAL's blending struct */
 struct blend_arg {
@@ -106,12 +126,13 @@ struct crop_arg {
 
 typedef int (*acquire_fn)(void *h, int type, uint8_t *plane);
 typedef int (*release_fn)(void *h, uint8_t plane);
-typedef int (*push_fn)(void *h, uint8_t plane, void *frame);
+typedef int (*push_fn)(void *h, uint8_t plane, struct frame *frame);
 typedef int (*crop_fn)(void *h, uint8_t plane, struct crop_arg *c);
 typedef int (*blend_fn)(void *h, uint8_t plane, struct blend_arg *b);
 typedef int (*scaler_fn)(void *self, unsigned w, unsigned h);
 typedef unsigned (*project_fn)(void *self, void *in, void *out);
 typedef int (*form_fn)(void *self, int type);
+typedef int (*draw_fn)(void *instance, struct draw_arg *a);
 
 static acquire_fn real_acquire;
 static release_fn real_release;
@@ -121,6 +142,8 @@ static blend_fn real_blend;
 static scaler_fn real_scaler;
 static project_fn real_project;
 static form_fn real_channel, real_type;
+static draw_fn draw_2d;
+static void *g_2d;                      /* our instance of the 2D engine */
 
 static char g_conf[256], g_log[256];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -128,17 +151,19 @@ static struct crop_arg g_want;          /* what the file asks for */
 static uint32_t g_of_w, g_of_h;         /* the frame size g_want is for */
 static bool g_want_swap;
 static bool g_swapped;                  /* the open view is swapped */
-/* The video planes DJI's sinks hold: one, or one per eye. */
+#define N_PLANES 6
+/* The planes DJI's sinks hold: the cameras' (one, or one per eye) and the UI plane. */
 static struct view_plane {
     const uint8_t *sink;                /* NULL: free */
     void *h;
     uint8_t plane;
+    bool ui;
     bool have_blend;
     bool shown;                         /* it got frames of the view */
     int last_rc;
     struct crop_arg crop;               /* as set by us */
     struct blend_arg base, blend;       /* the sink's own, and as set by us */
-} g_planes[4];
+} g_planes[N_PLANES];
 static int g_armed;
 
 static void logf_(const char *fmt, ...) {
@@ -227,7 +252,7 @@ static int conf_event(int in, const char *base, int ms) {
 
 /* The slot of (h, plane), NULL if it is not a Real View sink's. Call with g_mu held. */
 static struct view_plane *plane_of(void *h, uint8_t plane) {
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < N_PLANES; i++) {
         struct view_plane *p = &g_planes[i];
         if (p->sink && p->h == h && p->plane == plane)
             return *(void *const *)(p->sink + SINK_SMOOTHER_AT) ? NULL : p;
@@ -238,13 +263,13 @@ static struct view_plane *plane_of(void *h, uint8_t plane) {
 /* The sink passes a pointer to its own plane field: that names the object. */
 static int hook_acquire(void *h, int type, uint8_t *plane) {
     int r = real_acquire(h, type, plane);
-    if (r != 0 || type != PLANE_TYPE_VIDEO) return r;
+    if (r != 0) return r;
     const uint8_t *sink = plane - SINK_PLANE_AT;
     if (*(void *const *)(sink + SINK_HANDLE_AT) != h) return r;
     pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < N_PLANES; i++)
         if (!g_planes[i].sink) {
-            g_planes[i] = (struct view_plane){.sink = sink, .h = h, .plane = *plane};
+            g_planes[i] = (struct view_plane){.sink = sink, .h = h, .plane = *plane, .ui = type != PLANE_TYPE_VIDEO};
             break;
         }
     pthread_mutex_unlock(&g_mu);
@@ -290,15 +315,19 @@ static void place(struct view_plane *p, const struct crop_arg *c, const struct b
     p->last_rc = rc;
 }
 
-static int hook_push(void *h, uint8_t plane, void *frame) {
+static int hook_push(void *h, uint8_t plane, struct frame *frame) {
     pthread_mutex_lock(&g_mu);
     struct view_plane *p = frame ? plane_of(h, plane) : NULL;
     if (p && p->have_blend) {
-        uint32_t fw = *(const uint32_t *)((const uint8_t *)frame + 0x38);    /* duss_frame_buffer */
-        uint32_t fh = *(const uint32_t *)((const uint8_t *)frame + 0x3c);
-        struct crop_arg c = crop_in(fw, fh);
+        uint32_t fw = frame->w, fh = frame->h;
+        struct crop_arg c = p->ui ? (struct crop_arg){0} : crop_in(fw, fh);
         struct blend_arg b = p->base;
-        if (g_swapped) {
+        if (p->ui) {
+            if (frame->format == PIXFMT_NV12) {     /* hook_project's: no alpha in the pixels */
+                b.en_alpha = 1;
+                b.alpha = 255;
+            }
+        } else if (g_swapped) {
             b.x = INSET_X;
             b.y = INSET_Y;
             b.order = ORDER_ABOVE_UI;
@@ -319,29 +348,54 @@ static int hook_release(void *h, uint8_t plane) {
     if (p && p->shown) {
         static const struct crop_arg off;
         place(p, &off, &p->base);
-        g_swapped = false;
+        if (!p->ui) g_swapped = false;
     }
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < N_PLANES; i++)
         if (g_planes[i].h == h && g_planes[i].plane == plane) g_planes[i] = (struct view_plane){0};
     pthread_mutex_unlock(&g_mu);
     return real_release(h, plane);
 }
 
+static bool open_2d(void) {
+    if (g_2d) return true;
+    void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!hal) return false;
+    int (*open_dev)(const char *, const uint64_t *, void **) =
+        (int (*)(const char *, const uint64_t *, void **))dlsym(hal, "duss_hal_device_open");
+    int (*create)(void *, const uint8_t *, void **) =
+        (int (*)(void *, const uint8_t *, void **))dlsym(hal, "duss_hal_2d_create_instance");
+    draw_2d = (draw_fn)dlsym(hal, "duss_hal_2d_draw");
+    if (!open_dev || !create || !draw_2d) return false;
+    void *dev = NULL;
+    int r = open_dev("/dev/dji_c2d0", (const uint64_t[2]){0}, &dev);
+    if (dev && (r == 0 || r == HAL_ALREADY_OPEN)) r = create(dev, (const uint8_t[3]){0, 1, 0}, &g_2d);
+    if (!g_2d) logf_("no 2D engine (%d): the pictures stay as they are", r);
+    return g_2d != NULL;
+}
+
 static int hook_scaler(void *self, unsigned w, unsigned h) {
     pthread_mutex_lock(&g_mu);
-    bool swap = g_swapped = g_want_swap;
+    bool swap = g_swapped = g_want_swap && open_2d();
     pthread_mutex_unlock(&g_mu);
     return swap ? real_scaler(self, INSET_W, INSET_H) : real_scaler(self, w, h);
 }
 
 static unsigned hook_project(void *self, void *in, void *out) {
-    uint8_t *obj = self;
-    if (!memcmp(obj + PROJ_QUAD_INIT_AT, QUAD_DJI, sizeof QUAD_DJI)) {
-        pthread_mutex_lock(&g_mu);
-        memcpy(obj + PROJ_QUAD_AT, g_swapped ? QUAD_FULL : QUAD_DJI, sizeof(corners_t));
-        pthread_mutex_unlock(&g_mu);
-    }
-    return real_project(self, in, out);
+    struct frame *src = *(struct frame **)((uint8_t *)in + OMX_FRAME_AT);
+    struct frame *dst = *(struct frame **)((uint8_t *)out + OMX_FRAME_AT);
+    pthread_mutex_lock(&g_mu);
+    /* a frame once made NV12 stays so: the camera plane, and the swap with it, ends first */
+    bool swap = src->format == PIXFMT_NV12 && (g_swapped || dst->format == PIXFMT_NV12);
+    pthread_mutex_unlock(&g_mu);
+    if (!swap) return real_project(self, in, out);
+    dst->format = src->format;
+    dst->w = src->w;
+    dst->h = src->h;
+    dst->n_planes = src->n_planes;
+    memcpy(dst->planes, src->planes, sizeof dst->planes);
+    struct draw_arg a = {.blocking = 1, .src = src, .w = dst->w, .h = dst->h,
+                         .format = dst->format, .n_src = 1, .dst = dst};
+    return draw_2d(g_2d, &a) == 0 ? 0 : OMX_ERROR_HARDWARE;
 }
 
 /* Switching between PiP and 3D tells the camera which of the two to run. DJI aborts the media
