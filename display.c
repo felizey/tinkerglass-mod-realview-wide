@@ -157,6 +157,7 @@ static struct view_plane {
     void *h;
     uint8_t plane;
     bool ui;
+    bool drone;                         /* the drone's normal picture, not Real View */
     bool have_blend;
     bool shown;                         /* it got frames of the view */
     int last_rc;
@@ -253,8 +254,11 @@ static int conf_event(int in, const char *base, int ms) {
 static struct view_plane *plane_of(void *h, uint8_t plane) {
     for (int i = 0; i < N_PLANES; i++) {
         struct view_plane *p = &g_planes[i];
-        if (p->sink && p->h == h && p->plane == plane)
-            return *(void *const *)(p->sink + SINK_SMOOTHER_AT) ? NULL : p;
+        if (p->sink && p->h == h && p->plane == plane) {
+            /* kept: a sink that closes may have given its smoother up already */
+            if (*(void *const *)(p->sink + SINK_SMOOTHER_AT)) p->drone = true;
+            return p->drone ? NULL : p;
+        }
     }
     return NULL;
 }
@@ -347,8 +351,8 @@ static int hook_release(void *h, uint8_t plane) {
     if (p && p->shown) {
         static const struct crop_arg off;
         place(p, &off, &p->base);
-        if (!p->ui) g_swapped = false;
     }
+    if (p && !p->ui) g_swapped = false;         /* also when it closes before its first frame */
     for (int i = 0; i < N_PLANES; i++)
         if (g_planes[i].h == h && g_planes[i].plane == plane) g_planes[i] = (struct view_plane){0};
     pthread_mutex_unlock(&g_mu);

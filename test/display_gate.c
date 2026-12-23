@@ -163,6 +163,22 @@ int main(void) {
     hook_scaler(NULL, 1920, 1080);
     assert(scaler_w == 1920 && scaler_h == 1080);
 
+    /* A swapped view that closes before its first frame does not swap the next one; the drone's
+     * sink does not end the swap either when its smoother goes before its plane. */
+    open_sink(&drone, &h2, 1, true);
+    g_want_swap = true;
+    hook_scaler(NULL, 1920, 1080);
+    *(void **)(drone.b + SINK_SMOOTHER_AT) = NULL;
+    close_sink(&drone);
+    assert(g_swapped);
+    open_sink(&view, &h1, 1, false);
+    close_sink(&view);
+    g_want_swap = false;
+    open_sink(&eye[0], &h1, 1, false);
+    frame(&eye[0], 1280, 720);
+    assert(!g_swapped && blend.x == 176 && blend.order == 0);
+    close_sink(&eye[0]);
+
     /* Without the 2D engine the view opens as DJI's. */
     g_2d = NULL;
     g_want_swap = true;
