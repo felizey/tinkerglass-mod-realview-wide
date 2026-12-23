@@ -62,6 +62,8 @@ bin/realview_wide (main.c)
 - **When the camera restarts (rvw.c, main.c).** DJI's media server crashes when the camera goes
   away under an open Real View or while it is connecting to a new camera. So a setting changed
   with Real View open waits until it closes, and a camera younger than 8 s is left alone first.
+  Real View can open in those seconds: the UI half keeps the file `view_open` in the run folder
+  while it is open, and the program does not restart the camera until it is gone.
 - **Why a display crop (display.c).** The ISP expects 1920 pixels per line and fills the rest of
   each 1296-pixel line from its own line memory, which changes from frame to frame: a flickering
   band on the right. The display layer can crop a plane in hardware

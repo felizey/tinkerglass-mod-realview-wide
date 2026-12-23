@@ -29,6 +29,7 @@
 
 #include "tg.h"
 #include "tg_contract.h"
+#include "tg_realview_wide_contract.h"
 
 TG_MOD("realview_wide");
 
@@ -128,8 +129,21 @@ static int apply(int changed) {
 }
 
 /* DJI's media server crashes when the camera restarts under an open Real View (it keeps buffers
- * of the camera that is gone): a change waits until the view closes. */
+ * of the camera that is gone): a change waits until the view closes. The program may still be
+ * about to restart the camera when the view opens: a file tells it. */
 static atomic_bool g_waiting, g_open;
+static char g_view_file[300];
+
+static void set_open(bool on) {
+    if (atomic_exchange(&g_open, on) == on || !g_view_file[0]) return;
+    if (!on) {
+        unlink(g_view_file);
+        return;
+    }
+    int fd = open(g_view_file, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
+    else TG_LOG(H, TG_WARN, "%s: %s", g_view_file, strerror(errno));
+}
 
 static void apply_waiting(void) {
     if (atomic_exchange(&g_waiting, false)) apply(1);
@@ -144,10 +158,13 @@ long _ZN10VstManager16pushVstStateToEWE20LIVEVIEW_VST_STATE_t19VST_SWITCH_RESULT
     void *self, int state, int result) {
     static long (*real)(void *, int, int);
     if (!real) real = (long (*)(void *, int, int))dlsym(RTLD_NEXT, __func__);
+    bool on = state == STATE_ON || result == RESULT_SWITCHING;
+    if (on) set_open(true);
     long rc = real ? real(self, state, result) : 0;
-    bool open = state == STATE_ON || result == RESULT_SWITCHING;
-    atomic_store(&g_open, open);
-    if (!open) apply_waiting();
+    if (!on) {
+        set_open(false);
+        apply_waiting();
+    }
     return rc;
 }
 
@@ -155,6 +172,11 @@ long _ZN10VstManager16pushVstStateToEWE20LIVEVIEW_VST_STATE_t19VST_SWITCH_RESULT
  * passes this UI no setting changes. On a setting change a failure is only logged. */
 __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     H = host;
+    char run[256];
+    if (H->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) >= 0) {
+        snprintf(g_view_file, sizeof g_view_file, "%s/%s", run, TG_REALVIEW_WIDE_VIEW_FILE);
+        unlink(g_view_file);                            /* a UI that ended with the view open */
+    }
     return apply(0);
 }
 

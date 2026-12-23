@@ -84,7 +84,7 @@ static const struct mode {
     {"wide", SENSOR_WIDE "res = 0\nports = 0\n", "0,0,928,720", "1280x720"},
 };
 
-static char g_run[256], g_lib[300], g_log[300], g_cam_conf[300], g_disp_conf[300];
+static char g_run[256], g_lib[300], g_log[300], g_cam_conf[300], g_disp_conf[300], g_view[300];
 static const struct mode *g_mode;
 static int g_swap;                    /* the drone's picture fills the PiP view */
 static volatile sig_atomic_t g_term, g_handover, g_stop;   /* g_stop: either of them */
@@ -170,6 +170,19 @@ static int prop_flag(const char *key) {
 static int has_lib(pid_t pid) { return pid > 0 && inject_maps_has(pid, g_lib) == 1; }
 /* Any build's: the UI carries the mod. */
 static int has_any_lib(pid_t pid) { return pid > 0 && inject_maps_has(pid, LIB_NAME) == 1; }
+
+/* The mod's library is in the UI while the mod is part of the running session. A UI process
+ * that had it keeps it, so only a new one needs its maps read. */
+static int ui_has_mod(void) {
+    static pid_t ok;
+    if (ok && inject_alive(ok, UI)) return 1;
+    pid_t p = inject_find(UI);
+    ok = p && has_any_lib(p) ? p : 0;
+    return ok != 0;
+}
+
+/* Real View is open: rvw.c keeps the file while it is. A UI that is gone may have left it. */
+static int view_open(void) { return access(g_view, F_OK) == 0 && ui_has_mod(); }
 
 /* ---- the display crop -------------------------------------------------------------------- */
 
@@ -269,13 +282,23 @@ static long age_ms(pid_t pid) {
     return t.tv_sec * 1000L + t.tv_nsec / 1000000L - atoll(p) * 1000 / sysconf(_SC_CLK_TCK);
 }
 
-/* The media server connects to a camera 3 to 6 s after its start, and exits if the camera goes
- * away in the middle of that: let a new camera settle before restarting it. */
+/* The media server crashes when the camera goes away under an open Real View. */
+static void wait_view_closed(void) {
+    if (stopping() || !view_open()) return;
+    logf_("Real View is open: the camera restart waits until it closes");
+    while (!stopping() && view_open()) sleep_ms(200);
+}
+
+/* Wait until the camera can be restarted. The media server connects to a camera 3 to 6 s after
+ * its start, and exits if the camera goes away in the middle of that: a new one settles first.
+ * Real View can open meanwhile. */
 #define SETTLED_MS 8000
 static void settle_camera(void) {
+    wait_view_closed();
     long left;
     pid_t p = inject_find(CAMERA);
     if (p && (left = SETTLED_MS - age_ms(p)) > 0 && left <= SETTLED_MS) sleep_ms(left);
+    wait_view_closed();
 }
 
 /* Stopping (tgd kills us 3 s after SIGTERM): no waiting, and ctl.restart, which init completes
@@ -468,16 +491,6 @@ static int take_lock(long long stamp) {
     return fd;
 }
 
-/* The mod's library is in the UI while the mod is part of the running session. A UI process
- * that had it keeps it, so only a new one needs its maps read. */
-static int ui_has_mod(void) {
-    static pid_t ok;
-    if (ok && inject_alive(ok, UI)) return 1;
-    pid_t p = inject_find(UI);
-    ok = p && has_any_lib(p) ? p : 0;
-    return ok != 0;
-}
-
 int main(int argc, char **argv) {
     const char *run = getenv("TG_RUN_DIR");
     if (!run || !*run) {
@@ -488,6 +501,7 @@ int main(int argc, char **argv) {
     snprintf(g_log, sizeof g_log, "%s/%s", g_run, TG_REALVIEW_WIDE_LOG_FILE);
     snprintf(g_cam_conf, sizeof g_cam_conf, "%s/%s", g_run, TG_REALVIEW_WIDE_CAMERA_CONF);
     snprintf(g_disp_conf, sizeof g_disp_conf, "%s/%s", g_run, TG_REALVIEW_WIDE_DISPLAY_CONF);
+    snprintf(g_view, sizeof g_view, "%s/%s", g_run, TG_REALVIEW_WIDE_VIEW_FILE);
 
     /* <files>/bin/realview_wide -> <files>/realview_wide.so */
     char exe[256];
