@@ -75,6 +75,7 @@ static int start_program(const char *mode, const char *stamp, const char *pip) {
         free(envp);
         return -1;
     }
+    int fds = (int)sysconf(_SC_OPEN_MAX);
     pid_t pid = fork();
     if (pid == 0) {
         /* double fork: not our child, own session; only exec-safe calls */
@@ -86,6 +87,9 @@ static int start_program(const char *mode, const char *stamp, const char *pip) {
             setsid();
             int nul = open("/dev/null", O_RDWR);
             if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+            /* the UI's input devices, GPIOs and I2C buses are not ours to keep open */
+            for (int fd = 3; fd < fds; fd++)
+                if (fd != sp[1]) close(fd);
             execve(exe, argv, envp);
         }
         e = errno;
