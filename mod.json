@@ -34,7 +34,7 @@
   "config": {
     "mode": {
       "type": "enum",
-      "label": "Real View",
+      "label": "Real View (wide is always PiP)",
       "options": ["stock", "wide"],
       "default": "stock",
       "live": true,
@@ -42,11 +42,11 @@
     },
     "pip": {
       "type": "enum",
-      "label": "PiP: full view",
+      "label": "Full view if DJI's PiP is on",
       "options": ["cameras", "drone"],
       "default": "cameras",
       "live": true,
-      "help": "cameras: DJI's layout, the drone's picture small in the corner. drone: the drone's picture fills the view, the cameras are small in the corner. Applies the next time Real View opens as PiP."
+      "help": "cameras: DJI's layout, the drone's picture small in the corner. drone: the drone's picture fills the view, the cameras are small in the corner. Applies the next time Real View opens as PiP. It does not turn PiP on: with stock you choose PiP or 3D in DJI's own menu; wide is always PiP."
     }
   }
 }

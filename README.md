@@ -2,7 +2,7 @@
 
 Stock Real View shows the centre 1420 × 799 of a 1920 × 814 sensor window: about 39° × 22°.
 The front cameras are 5 MP parts (2592 × 1944); the firmware just programs a small window.
-The setting **Real View**:
+The setting **Real View (wide is always PiP)**:
 
 | mode | what you see | field of view | size on the display |
 |---|---|---|---|
@@ -13,14 +13,15 @@ The angles are measured against the raw sensor frames (±2°). The picture is ce
 no flickering edge. The vertical field stops at 43° because the camera pipeline accepts only 814
 lines per frame: 1628 of the sensor's 1944 rows with 2× binning.
 
-The setting **PiP: full view** works with either mode:
+The setting **Full view if DJI's PiP is on** works with either mode:
 
 | option | the view | small, in the top left corner |
 |---|---|---|
 | `cameras` | the front cameras (DJI's layout) | the drone's picture with its OSD |
 | `drone` | the drone's picture with its OSD | the front cameras |
 
-It applies the next time Real View opens as PiP.
+It applies the next time Real View opens as PiP. It does not turn PiP on: with `stock` you choose
+PiP or 3D in DJI's own menu, with `wide` it is always PiP.
 
 DJI's Real View is either *PiP* or *3D* (one camera per eye, without the drone's picture). The
 wide picture has another scale than DJI's 3D calibration expects, so depth and size would be
