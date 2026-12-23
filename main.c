@@ -1,7 +1,10 @@
 /*
  * realview_wide — the mod's program: puts Real View into the chosen mode and keeps it there.
  *
- * Modes (setting `mode`):
+ * Setting `pip`: which picture fills the PiP view, the cameras' (DJI's layout) or the drone's
+ * (display.c swaps them). It works with either mode.
+ *
+ * Setting `mode`:
  *   stock  DJI's Real View: the centre 1420 x 799 of the stock sensor window, ~39 x 22 deg.
  *   wide   the sensor's 2x2-binned full-width readout; the ISP keeps its usual crop and
  *          the display shows the real part of it: 928 x 720, ~54 x 43 deg, full size.
@@ -11,13 +14,14 @@
  * injection (inject.c): dji_camera3 (camera.c, the sensor mode and its tables, only
  * possible within the first second of a camera start, so the camera is restarted) and
  * dji_media_server (display.c, the display crop that hides the padding and centres the
- * picture). Nothing is written outside our run folder; a camera restart or a power
+ * picture, and the swap). Nothing is written outside our run folder; a camera restart or a power
  * cycle undoes everything.
  *
  * Started by the preload (rvw.c) when the UI starts and when the setting changes, with the
- * mode and the time of the request as arguments; one instance at a time, the newest request wins. While wide is on it stays and re-applies
- * the mode when DJI restarts either process. Back to stock: on the setting, on SIGTERM,
- * when the UI runs without the mod, or when the camera keeps failing.
+ * settings and the time of the request as arguments; one instance at a time, the newest request
+ * wins. Unless everything is stock it stays and re-applies them when DJI restarts either
+ * process. Back to stock: on the setting, on SIGTERM, when the UI runs without the mod, or when
+ * the camera keeps failing.
  *
  * Injection needs ptrace, which the goggles' policy allows only because tinkerglass
  * sessions run SELinux permissive.
@@ -33,6 +37,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,6 +86,7 @@ static const struct mode {
 
 static char g_run[256], g_lib[300], g_log[300], g_cam_conf[300], g_disp_conf[300];
 static const struct mode *g_mode;
+static int g_swap;                    /* the drone's picture fills the PiP view */
 static volatile sig_atomic_t g_term, g_handover, g_stop;   /* g_stop: either of them */
 static pid_t g_cam, g_media;          /* the processes that carry our library */
 static long g_cam_armed;              /* when g_cam got the mode (ms) */
@@ -140,9 +146,9 @@ static int write_file(const char *path, const char *text) {
     return ok && rename(tmp, path) == 0 ? 0 : -1;
 }
 
-static int set_crop(const char *crop) {
+static int set_display(const char *crop, int swap) {
     char text[400];
-    snprintf(text, sizeof text, "crop = %s\nof = %s\nlog = %s\n", crop, g_mode->of, g_log);
+    snprintf(text, sizeof text, "crop = %s\nof = %s\nswap = %d\nlog = %s\n", crop, g_mode->of, swap, g_log);
     if (write_file(g_disp_conf, text) == 0) return 0;
     logf_("cannot write %s: %s", g_disp_conf, strerror(errno));
     return -1;
@@ -283,7 +289,7 @@ static int apply_camera(void) {
 static int back_to_stock(const char *why) {
     logf_("back to stock: %s", why);
     int rc;
-    for (int i = 0; (rc = set_crop("off")) < 0 && i < 2; i++) sleep_ms(50);
+    for (int i = 0; (rc = set_display("off", 0)) < 0 && i < 2; i++) sleep_ms(50);
     pid_t cam = inject_find(CAMERA);
     if (has_any_lib(cam)) {
         __system_property_set("ctl.restart", CAMERA);
@@ -309,7 +315,7 @@ static int check_camera(void) {
     /* init says "running" right after its fork, before the exec gives the process its name */
     if (!p && svc_running(CAMERA_PROP)) p = wait_camera(0, 1000, &seen);
     if (p == g_cam) return 0;
-    set_crop("off");
+    set_display("off", g_swap);
     /* A camera that dies soon after getting the mode is the mode's fault: twice in two
      * minutes and it stays stock (every crash also costs a core dump in /blackbox). */
     if (g_cam && now_ms() - g_cam_armed < 60000) {
@@ -328,7 +334,7 @@ static int check_camera(void) {
     if (!p) return 0;                                   /* off for now: wait for it */
     logf_("camera: restarted by the firmware (%d)", (int)p);
     if (arm_camera(p, seen) == 0 || apply_camera() == 0) {
-        g_crop_failures = set_crop(g_mode->crop) < 0;
+        g_crop_failures = set_display(g_mode->crop, g_swap) < 0;
         return 0;
     }
     if (!fail_t0 || now_ms() - fail_t0 > 120000) {
@@ -467,10 +473,12 @@ int main(int argc, char **argv) {
     }
     snprintf(g_lib, sizeof g_lib, "%s%s", exe, LIB_NAME);
 
-    /* the mode as the loader read the setting, and when (rvw.c): one reader for both */
+    /* the settings as the loader read them, and when (rvw.c): one reader for both */
     g_mode = &MODES[0];
     for (unsigned i = 0; argc > 1 && i < sizeof MODES / sizeof MODES[0]; i++)
         if (!strcmp(argv[1], MODES[i].name)) g_mode = &MODES[i];
+
+    g_swap = argc > 3 && !strcmp(argv[3], "drone");
 
     int lock = take_lock(argc > 2 ? atoll(argv[2]) : 0);
     if (lock == -2) {
@@ -493,19 +501,21 @@ int main(int argc, char **argv) {
 
     char build[PROP_VALUE_MAX] = {0};
     __system_property_get("ro.dji.build.version", build);
-    logf_("mode %s (build %s)", g_mode->name, build);
+    logf_("mode %s, %s fills the PiP view (build %s)", g_mode->name, g_swap ? "the drone" : "the cameras", build);
 
-    if (!g_mode->camera) return back_to_stock("the setting") < 0;
+    if (!g_mode->camera && !g_swap) return back_to_stock("the setting") < 0;
     if (strcmp(build, BUILD_TESTED)) {
         logf_("the patches are for %s: staying stock", BUILD_TESTED);
         back_to_stock("other firmware");
         return 1;
     }
-    char conf[1200];                                     /* camera.c logs here too */
-    snprintf(conf, sizeof conf, "%slog = %s\n", g_mode->camera, g_log);
-    if (write_file(g_cam_conf, conf) < 0) {
-        logf_("cannot write %s: %s", g_cam_conf, strerror(errno));
-        return 1;
+    if (g_mode->camera) {
+        char conf[1200];                                 /* camera.c logs here too */
+        snprintf(conf, sizeof conf, "%slog = %s\n", g_mode->camera, g_log);
+        if (write_file(g_cam_conf, conf) < 0) {
+            logf_("cannot write %s: %s", g_cam_conf, strerror(errno));
+            return 1;
+        }
     }
 
     /* A camera that already runs this mode (a handover from the previous instance) stays, with
@@ -520,20 +530,22 @@ int main(int argc, char **argv) {
     int cur_pid = 0;
     long cur_armed = 0;
     pid_t cam = inject_find(CAMERA);
-    if (cam && has_lib(cam) && sscanf(cur, "%d %15s %ld", &cur_pid, cur_mode, &cur_armed) == 3 &&
-        cur_pid == (int)cam && !strcmp(cur_mode, g_mode->name)) {
+    bool runs = g_mode->camera && cam && has_lib(cam) &&
+        sscanf(cur, "%d %15s %ld", &cur_pid, cur_mode, &cur_armed) == 3 && cur_pid == (int)cam &&
+        !strcmp(cur_mode, g_mode->name);
+    if (!runs) set_display("off", g_swap);
+    if (!g_mode->camera) {
+        back_to_stock("the camera");
+    } else if (runs) {
         g_cam = cam;
         g_cam_armed = cur_armed;
         logf_("camera: %d already runs %s", (int)cam, g_mode->name);
-    } else {
-        set_crop("off");
-        if (apply_camera() < 0) {
-            back_to_stock("the camera did not take the mode");
-            return 1;
-        }
+    } else if (apply_camera() < 0) {
+        back_to_stock("the camera did not take the mode");
+        return 1;
     }
     arm_display();
-    g_crop_failures = set_crop(g_mode->crop) < 0;
+    g_crop_failures = set_display(g_mode->crop, g_swap) < 0;
 
     if (start_watch() < 0) {
         logf_("cannot watch the services: %s", strerror(errno));
@@ -560,13 +572,13 @@ int main(int argc, char **argv) {
         if (stopping()) break;
         timeout = -1;
 
-        int cam = check_camera();
+        int cam = g_mode->camera ? check_camera() : 0;
         if (cam < 0) break;
         if (cam > 0) due_in(&timeout, 0);
         /* Without the crop the picture has a flickering band: a mode that cannot show it goes. */
         if (g_crop_failures && now_ms() >= crop_due) {
             crop_due = now_ms() + 1000;
-            if (set_crop(g_mode->crop) == 0) g_crop_failures = 0;
+            if (set_display(g_mode->crop, g_swap) == 0) g_crop_failures = 0;
             else if (++g_crop_failures >= 5) {
                 back_to_stock("cannot publish the crop");
                 break;

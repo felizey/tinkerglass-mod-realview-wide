@@ -1,11 +1,11 @@
 /*
  * realview_wide — the preload half in dji_glasses: start the mod's program.
  *
- * The program (main.c) applies the `mode` setting and keeps it applied. It is
- * started here when the UI starts with a wide mode set, and whenever the setting
- * changes (it is "live": no UI reload), with the mode as read here and when it was read
- * (CLOCK_BOOTTIME ms). Starting it again is always safe: the newest request takes over from
- * the running one, an older one that arrives late is ignored.
+ * The program (main.c) applies the settings and keeps them applied. It is started here when
+ * the UI starts with anything but stock set, and whenever a setting changes (they are "live":
+ * no UI reload), with the settings as read here and
+ * when they were read (CLOCK_BOOTTIME ms). Starting it again is always safe: the newest request
+ * takes over from the running one, an older one that arrives late is ignored.
  *
  * This library also carries camera.c and display.c, for the injection into the
  * camera and the media server; nothing of them runs in the UI.
@@ -26,7 +26,6 @@
 
 #include "tg.h"
 #include "tg_contract.h"
-#include "view_state.h"
 
 TG_MOD("realview_wide");
 
@@ -35,7 +34,7 @@ static const tg_host *H;
 /* ---- the program ---------------------------------------------------------------------------- */
 
 /* 0 once the program runs, -1 if it could not be started. */
-static int start_program(const char *mode, const char *stamp) {
+static int start_program(const char *mode, const char *stamp, const char *pip) {
     char files[256], run[256], data[256], cfg[256], exe[300];
     if (H->path(TG_PATH_KIND_FILES, NULL, files, sizeof files) < 0 || H->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) < 0 ||
         H->path(TG_PATH_KIND_DATA, NULL, data, sizeof data) < 0 || H->path(TG_PATH_KIND_CONFIG, NULL, cfg, sizeof cfg) < 0) {
@@ -64,7 +63,7 @@ static int start_program(const char *mode, const char *stamp) {
     envp[k++] = e_data;
     envp[k++] = e_cfg;
     envp[k++] = e_root;
-    char *argv[] = {exe, (char *)mode, (char *)stamp, NULL};
+    char *argv[] = {exe, (char *)mode, (char *)stamp, (char *)pip, NULL};
 
     /* The children report a failed fork or exec through the pipe; a successful exec closes it
      * (close-on-exec), so an empty read means the program runs. */
@@ -110,24 +109,21 @@ static int start_program(const char *mode, const char *stamp) {
 
 /* -1 only when the program was needed and could not be started. */
 static int apply(int changed) {
-    char mode[16] = "stock", stamp[24];
+    char mode[16] = "stock", pip[16] = "cameras", stamp[24];
     H->cfg_get(NULL, "mode", mode, sizeof mode);
+    H->cfg_get(NULL, "pip", pip, sizeof pip);
     struct timespec t;
     clock_gettime(CLOCK_BOOTTIME, &t);
     snprintf(stamp, sizeof stamp, "%lld", (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000);
-    if (!strcmp(mode, "stock") && !changed) return 0;   /* stock at start: nothing to undo */
-    TG_LOG(H, TG_INFO, "mode %s", mode);
-    return start_program(mode, stamp);
+    if (!strcmp(mode, "stock") && strcmp(pip, "drone") && !changed) return 0;   /* stock at start: nothing to undo */
+    TG_LOG(H, TG_INFO, "mode %s, %s fill the PiP view", mode, pip);
+    return start_program(mode, stamp, pip);
 }
 
 /* A start that fails here fails the init: the session's health shows it, and the loader then
  * passes this UI no setting changes. On a setting change a failure is only logged. */
 __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     H = host;
-    if (rvw_view_start(host) < 0) {
-        TG_LOG(H, TG_ERROR, "cannot publish Real View state");
-        return -1;
-    }
     return apply(0);
 }
 
