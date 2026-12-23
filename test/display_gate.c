@@ -11,6 +11,7 @@ static struct blend_arg blend;
 static int fake_acquire(void *h, int type, uint8_t *plane) { (void)h; *plane = type == 1 ? 4 : 5; return 0; }
 static int fake_release(void *h, uint8_t plane) { (void)h; (void)plane; return 0; }
 static int fake_push(void *h, uint8_t plane, void *f) { (void)h; (void)plane; (void)f; return 0; }
+static int refuse(void *self, int type) { (void)self; (void)type; return -1001; }
 static int fake_scaler(void *self, unsigned w, unsigned h) { (void)self; scaler_w = w; scaler_h = h; return 0; }
 static unsigned fake_project(void *self, void *in, void *out) { (void)self; (void)in; (void)out; return 0; }
 
@@ -149,5 +150,9 @@ int main(void) {
     reject_crop = false;
     frame(&view, 1920, 1080);
     assert(crop.en && blend.x == 264);
+    /* a form change DJI refuses does not fail the request it came with */
+    real_channel = real_type = refuse;
+    assert(hook_channel(NULL, 0) == 0 && hook_type(NULL, 0) == 0);
+
     puts("Drone and UI planes untouched. Real View centred or swapped, and put back on closing.");
 }

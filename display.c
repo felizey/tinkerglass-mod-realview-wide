@@ -25,6 +25,9 @@
  * sink is touched, from the moment it takes its plane until it gives it back, and crop and
  * position are put back before it does.
  *
+ * It also keeps DJI's code going when Real View's form changes at a bad time: during a camera
+ * restart (hook_channel) and while the view is open (hook_type).
+ *
  * The program writes the config, renamed into place; a change applies with the next frame:
  *
  *   crop = x,y,w,h      source rectangle, in a frame of the size `of` gives
@@ -108,6 +111,7 @@ typedef int (*crop_fn)(void *h, uint8_t plane, struct crop_arg *c);
 typedef int (*blend_fn)(void *h, uint8_t plane, struct blend_arg *b);
 typedef int (*scaler_fn)(void *self, unsigned w, unsigned h);
 typedef unsigned (*project_fn)(void *self, void *in, void *out);
+typedef int (*form_fn)(void *self, int type);
 
 static acquire_fn real_acquire;
 static release_fn real_release;
@@ -116,6 +120,7 @@ static crop_fn real_crop;
 static blend_fn real_blend;
 static scaler_fn real_scaler;
 static project_fn real_project;
+static form_fn real_channel, real_type;
 
 static char g_conf[256], g_log[256];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -339,6 +344,24 @@ static unsigned hook_project(void *self, void *in, void *out) {
     return real_project(self, in, out);
 }
 
+/* Switching between PiP and 3D tells the camera which of the two to run. DJI aborts the media
+ * server when the camera is not up, which it is not for seconds after this mod restarts it. A
+ * camera that starts runs both, and either form works with that. */
+static int hook_channel(void *self, int type) {
+    int r = real_channel(self, type);
+    if (r != 0) logf_("the camera is away, it keeps both on (%d)", r);
+    return 0;
+}
+
+/* An open view cannot change its form, and DJI drops the whole request for it, closing the view
+ * included. A UI that restarts under a view in PiP that is on only for this mod (view_type.c)
+ * closes it as the 3D one the user chose, so it would stay open for good. */
+static int hook_type(void *self, int type) {
+    int r = real_type(self, type);
+    if (r != 0) logf_("the open view keeps its form (%d)", r);
+    return 0;
+}
+
 /* The calls to `sym` in `lib`; the function itself lives in `home`. */
 static struct hook {
     const char *lib, *sym, *home;
@@ -353,6 +376,10 @@ static struct hook {
 #undef HAL
     {"libWorkModeLiveview.so", "_ZN3dji14VirtualBackVST15setScalerOutputEjj", "libWorkModeLiveview.so",
      (void *)hook_scaler, (void **)&real_scaler, false},
+    {"libWorkModeLiveview.so", "_ZN3dji13CameraManager13camChannalSetENS0_16CAM_CHANNAL_TYPEE",
+     "libWorkModeLiveview.so", (void *)hook_channel, (void **)&real_channel, false},
+    {"libWorkModeLiveview.so", "_ZN3dji16LiveviewWorkMode29dealWithLiveviewVstTypeChangeE19LIVEVIEW_VST_TYPE_t",
+     "libWorkModeLiveview.so", (void *)hook_type, (void **)&real_type, false},
     {"libOmxDspProjector.so", "_ZN3dji12DspProjector16projectViewFrameEP20OMX_BUFFERHEADERTYPES2_",
      "libOmxDspProjector.so", (void *)hook_project, (void **)&real_project, false},
 };

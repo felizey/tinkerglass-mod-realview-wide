@@ -253,6 +253,31 @@ static pid_t wait_camera(pid_t old, long ms, long *seen) {
     return 0;
 }
 
+/* How long process `pid` has run, in ms; -1 if it is gone. */
+static long age_ms(pid_t pid) {
+    char path[32], b[512] = "";
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    (void)!read(fd, b, sizeof b - 1);
+    close(fd);
+    char *p = strrchr(b, ')');
+    for (int field = 2; p && field < 22; field++) p = strchr(p + 1, ' ');       /* starttime */
+    if (!p) return -1;
+    struct timespec t;
+    clock_gettime(CLOCK_BOOTTIME, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L - atoll(p) * 1000 / sysconf(_SC_CLK_TCK);
+}
+
+/* The media server connects to a camera 3 to 6 s after its start, and exits if the camera goes
+ * away in the middle of that: let a new camera settle before restarting it. */
+#define SETTLED_MS 8000
+static void settle_camera(void) {
+    long left;
+    pid_t p = inject_find(CAMERA);
+    if (p && (left = SETTLED_MS - age_ms(p)) > 0 && left <= SETTLED_MS) sleep_ms(left);
+}
+
 /* Stopping (tgd kills us 3 s after SIGTERM): no waiting, and ctl.restart, which init completes
  * for a camera that is still exiting, where a ctl.start would be ignored. */
 static void restart_camera(void) {
@@ -269,6 +294,8 @@ static int apply_camera(void) {
             logf_("camera: switched off by the firmware (dji.camera_service = 0), waiting");
             return -1;
         }
+        settle_camera();
+        if (stopping()) break;
         pid_t old = inject_find(CAMERA);
         restart_camera();
         long seen = 0;
@@ -279,7 +306,6 @@ static int apply_camera(void) {
         }
         if (arm_camera(p, seen) == 0) return 0;
         logf_("camera: attempt %d missed the window", attempt);
-        sleep_ms(3000);
     }
     return -1;
 }
@@ -288,6 +314,8 @@ static int apply_camera(void) {
  * (tgd allows 3 s after SIGTERM). 0 once the crop is off and no camera carries our library. */
 static int back_to_stock(const char *why) {
     logf_("back to stock: %s", why);
+    if (!stopping() && has_any_lib(inject_find(CAMERA))) settle_camera();
+    if (g_handover) return 0;                           /* the new instance decides */
     int rc;
     for (int i = 0; (rc = set_display("off", 0)) < 0 && i < 2; i++) sleep_ms(50);
     pid_t cam = inject_find(CAMERA);
@@ -534,6 +562,9 @@ int main(int argc, char **argv) {
         sscanf(cur, "%d %15s %ld", &cur_pid, cur_mode, &cur_armed) == 3 && cur_pid == (int)cam &&
         !strcmp(cur_mode, g_mode->name);
     if (!runs) set_display("off", g_swap);
+    /* before the camera goes away (display.c, hook_channel), and not while a new one sends its
+     * first frames: stopping the media server's threads then has crashed it */
+    while (arm_display() < 0 && g_disp_tries && !display_given_up(g_disp_failed)) {}
     if (!g_mode->camera) {
         back_to_stock("the camera");
     } else if (runs) {
@@ -544,7 +575,6 @@ int main(int argc, char **argv) {
         back_to_stock("the camera did not take the mode");
         return 1;
     }
-    arm_display();
     g_crop_failures = set_display(g_mode->crop, g_swap) < 0;
 
     if (start_watch() < 0) {

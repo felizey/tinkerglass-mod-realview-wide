@@ -22,6 +22,11 @@ The setting **PiP: full view** works with either mode:
 
 It applies the next time Real View opens as PiP.
 
+DJI's Real View is either *PiP* or *3D* (one camera per eye, without the drone's picture). The
+wide picture has another scale than DJI's 3D calibration expects, so depth and size would be
+wrong: while `wide` is on, Real View always opens as PiP. Your own choice stays saved and counts
+again with `stock`.
+
 An earlier `full` mode (the whole readout, ~65° × 43°, shown smaller) is gone for now: the
 camera did not survive it in PiP. A saved `full` reads as `stock`.
 
@@ -35,6 +40,7 @@ To stop the double tap from opening Real View, use core.display's setting (Setti
 
 ```
 setting changes / UI starts      rvw.c (in dji_glasses) starts bin/realview_wide;
+                                 view_type.c keeps Real View on PiP while wide is on
 bin/realview_wide (main.c)
   ├─ dji_camera3: restart it, inject realview_wide.so ~600 ms after it starts,
   │    camfov_arm(camera.conf)       camera.c: sensor mode + tables, before the sensor probe
@@ -53,6 +59,12 @@ bin/realview_wide (main.c)
   full-resolution ones: otherwise single frames start one row late, which swaps the Bayer pattern
   and tints the picture purple. Every patch checks the bytes it replaces first; the program
   refuses any build other than 10.00.67.17.
+- **Both cameras stay on (camera.c).** For PiP DJI switches to the left camera alone, and that
+  pipeline feeds the ISP straight from the sensor. The short lines have to be padded in memory
+  first, so nothing would come out: the patched camera keeps both on, as it does for 3D.
+- **When the camera restarts (rvw.c, main.c).** DJI's media server crashes when the camera goes
+  away under an open Real View or while it is connecting to a new camera. So a setting changed
+  with Real View open waits until it closes, and a camera younger than 8 s is left alone first.
 - **Why a display crop (display.c).** The ISP expects 1920 pixels per line and fills the rest of
   each 1296-pixel line from its own line memory, which changes from frame to frame: a flickering
   band on the right. The display layer can crop a plane in hardware
@@ -92,7 +104,10 @@ or a power cycle undoes everything; nothing here touches a partition.
 
 ## What can go wrong
 
-- Changing the mode restarts the camera: Real View goes black; leave and re-enter it.
+- Changing the mode restarts the camera: Real View opened within the next ten seconds or so
+  stays black until the camera is back.
+- Stopping or starting the session (`tg stop`, `tg start`) while Real View is open restarts the
+  camera under it. DJI's media server may crash then; init starts it again within seconds.
 - If the camera dies after the injection or the window is missed four times, the program puts
   the stock camera back; three failures within two minutes end it. A camera that ends within a
   minute of getting the mode, twice in two minutes, also ends it (stock). Its log is
@@ -112,6 +127,7 @@ or a power cycle undoes everything; nothing here touches a partition.
 | `rvw.c` | preload in `dji_glasses`: starts the program at UI start and on a setting change |
 | `camera.c` | injected into `dji_camera3`: sensor tables, register list, port records, stream configs (plus diagnostic options for research) |
 | `display.c` | injected into `dji_media_server`: the Real View picture's crop, position and the swap |
+| `view_type.c` | in `dji_glasses`: Real View opens as PiP while `wide` is on; tells `rvw.c` when it is closed |
 | `main.c` | the program: modes, restarts, injection, watching |
 | `inject.c` | minimal aarch64 ptrace injector: remote `dlopen` + one call |
 | `contract.json` | the program's run-dir file names, the processes it watches, the tested build |
