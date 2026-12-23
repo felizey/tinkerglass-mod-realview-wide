@@ -921,7 +921,7 @@ static void hook_vdev_format(void) {
 }
 
 /*
- * Real View's PiP form asks for the left camera alone, and that pipeline feeds the ISP straight
+ * Real View with PiP on asks for the left camera alone, and that pipeline feeds the ISP straight
  * from the sensor: no buffer to pad, so not a single frame of the short lines comes out. Keep
  * the start-up group, both cameras, whose frames go through memory; the picture is the same.
  */

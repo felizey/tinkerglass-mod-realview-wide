@@ -118,7 +118,7 @@ int main(void) {
         assert(!crop.en && blend.x == 0);
     }
 
-    /* 3D: both eyes. */
+    /* PiP off: a plane per eye. */
     crops = 0;
     open_sink(&eye[0], &h1, 1, false);
     open_sink(&eye[1], &h2, 1, false);
@@ -178,9 +178,9 @@ int main(void) {
     reject_crop = false;
     frame(&view, 1920, 1080);
     assert(crop.en && blend.x == 264);
-    /* a form change DJI refuses does not fail the request it came with */
-    real_channel = real_type = refuse;
-    assert(hook_channel(NULL, 0) == 0 && hook_type(NULL, 0) == 0);
+    /* a camera that is away does not fail the request */
+    real_channel = refuse;
+    assert(hook_channel(NULL, 0) == 0);
 
     puts("Drone and UI planes untouched. Real View centred or swapped, and put back on closing.");
 }

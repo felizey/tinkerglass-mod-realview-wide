@@ -2,11 +2,11 @@
  * realview_wide — the display half, inside dji_media_server: the camera picture's crop,
  * place and size.
  *
- * DJI's Real View has two forms. In "PiP" (virtual liveview) the front cameras are the
- * display's video plane, 1920 x 1080 (scaled from 1280 x 720 by the GDC), and the drone's
- * picture with the OSD is drawn small into the transparent UI plane above it. In "3D" each
- * eye gets its own camera, 1280 x 720. Either way a dji::DisplaySink (libOmxLiveDispSink.so)
- * hands the camera frames to the display HAL.
+ * With DJI's PiP on (virtual liveview) the front cameras are the display's video plane,
+ * 1920 x 1080 (scaled from 1280 x 720 by the GDC), and the drone's picture with the OSD is drawn
+ * small into the transparent UI plane above it. With PiP off each eye has its own video plane,
+ * 1280 x 720: one camera for both in DJI's 2D setting, a camera per eye in 3D. Either way a
+ * dji::DisplaySink (libOmxLiveDispSink.so) hands the camera frames to the display HAL.
  *
  * Crop. The wide sensor mode delivers a frame whose right part is padding the ISP fills from
  * its own line memory, which flickers. The display can crop a plane (it shows the crop pixel
@@ -26,8 +26,7 @@
  * sink is touched, from the moment it takes its plane until it gives it back, and crop and
  * position are put back before it does.
  *
- * It also keeps DJI's code going when Real View's form changes at a bad time: during a camera
- * restart (hook_channel) and while the view is open (hook_type).
+ * It also keeps DJI's code going when PiP is switched during a camera restart (hook_channel).
  *
  * The program writes the config, renamed into place; a change applies with the next frame:
  *
@@ -141,7 +140,7 @@ static crop_fn real_crop;
 static blend_fn real_blend;
 static scaler_fn real_scaler;
 static project_fn real_project;
-static form_fn real_channel, real_type;
+static form_fn real_channel;
 static draw_fn draw_2d;
 static void *g_2d;                      /* our instance of the 2D engine */
 
@@ -398,21 +397,12 @@ static unsigned hook_project(void *self, void *in, void *out) {
     return draw_2d(g_2d, &a) == 0 ? 0 : OMX_ERROR_HARDWARE;
 }
 
-/* Switching between PiP and 3D tells the camera which of the two to run. DJI aborts the media
+/* Switching PiP tells the camera to run one sensor (PiP on) or both. DJI aborts the media
  * server when the camera is not up, which it is not for seconds after this mod restarts it. A
- * camera that starts runs both, and either form works with that. */
+ * camera that starts runs both, and Real View works with that either way. */
 static int hook_channel(void *self, int type) {
     int r = real_channel(self, type);
     if (r != 0) logf_("the camera is away, it keeps both on (%d)", r);
-    return 0;
-}
-
-/* An open view cannot change its form, and DJI drops the whole request for it, closing the view
- * included. A UI that restarts under a view in PiP that is on only for this mod (view_type.c)
- * closes it as the 3D one the user chose, so it would stay open for good. */
-static int hook_type(void *self, int type) {
-    int r = real_type(self, type);
-    if (r != 0) logf_("the open view keeps its form (%d)", r);
     return 0;
 }
 
@@ -432,8 +422,6 @@ static struct hook {
      (void *)hook_scaler, (void **)&real_scaler, false},
     {"libWorkModeLiveview.so", "_ZN3dji13CameraManager13camChannalSetENS0_16CAM_CHANNAL_TYPEE",
      "libWorkModeLiveview.so", (void *)hook_channel, (void **)&real_channel, false},
-    {"libWorkModeLiveview.so", "_ZN3dji16LiveviewWorkMode29dealWithLiveviewVstTypeChangeE19LIVEVIEW_VST_TYPE_t",
-     "libWorkModeLiveview.so", (void *)hook_type, (void **)&real_type, false},
     {"libOmxDspProjector.so", "_ZN3dji12DspProjector16projectViewFrameEP20OMX_BUFFERHEADERTYPES2_",
      "libOmxDspProjector.so", (void *)hook_project, (void **)&real_project, false},
 };

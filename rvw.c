@@ -8,7 +8,7 @@
  * takes over from the running one, an older one that arrives late is ignored.
  *
  * This library also carries camera.c and display.c, for the injection into the
- * camera and the media server; nothing of them runs in the UI. view_type.c does.
+ * camera and the media server; nothing of them runs in the UI.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,7 @@
 
 #include "tg.h"
 #include "tg_contract.h"
-#include "view_type.h"
+#include "tg_sym.h"
 
 TG_MOD("realview_wide");
 
@@ -118,7 +119,6 @@ static int apply(int changed) {
     char mode[16] = "stock", pip[16] = "cameras", stamp[24];
     H->cfg_get(NULL, "mode", mode, sizeof mode);
     H->cfg_get(NULL, "pip", pip, sizeof pip);
-    rvw_pip_only(!strcmp(mode, "wide"));
     struct timespec t;
     clock_gettime(CLOCK_BOOTTIME, &t);
     snprintf(stamp, sizeof stamp, "%lld", (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000);
@@ -129,10 +129,26 @@ static int apply(int changed) {
 
 /* DJI's media server crashes when the camera restarts under an open Real View (it keeps buffers
  * of the camera that is gone): a change waits until the view closes. */
-static atomic_bool g_waiting;
+static atomic_bool g_waiting, g_open;
 
-void rvw_view_closed(void) {
+static void apply_waiting(void) {
     if (atomic_exchange(&g_waiting, false)) apply(1);
+}
+
+#define STATE_ON 1
+#define RESULT_SWITCHING 2
+
+/* VstManager::pushVstStateToEW(state, result): what Real View is now, on every change. */
+__attribute__((visibility("default")))
+long _ZN10VstManager16pushVstStateToEWE20LIVEVIEW_VST_STATE_t19VST_SWITCH_RESULT_E(
+    void *self, int state, int result) {
+    static long (*real)(void *, int, int);
+    if (!real) real = (long (*)(void *, int, int))tg_sym_next(__func__, NULL);
+    long rc = real ? real(self, state, result) : 0;
+    bool open = state == STATE_ON || result == RESULT_SWITCHING;
+    atomic_store(&g_open, open);
+    if (!open) apply_waiting();
+    return rc;
 }
 
 /* A start that fails here fails the init: the session's health shows it, and the loader then
@@ -145,6 +161,6 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
 __attribute__((visibility("default"))) void tg_mod_changed(int what) {
     if (!H || !(what & TG_CHANGED_CONFIG)) return;
     atomic_store(&g_waiting, true);
-    if (rvw_view_open()) TG_LOG(H, TG_INFO, "Real View is open: the change waits until it closes");
-    else rvw_view_closed();
+    if (atomic_load(&g_open)) TG_LOG(H, TG_INFO, "Real View is open: the change waits until it closes");
+    else apply_waiting();
 }

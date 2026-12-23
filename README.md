@@ -2,12 +2,12 @@
 
 Stock Real View shows the centre 1420 × 799 of a 1920 × 814 sensor window: about 39° × 22°.
 The front cameras are 5 MP parts (2592 × 1944); the firmware just programs a small window.
-The setting **Real View (wide is always PiP)**:
+The setting **Real View**:
 
 | mode | what you see | field of view | size on the display |
 |---|---|---|---|
 | `stock` | DJI's view | ~39° × 22° | full |
-| `wide` | the sensor's full-width readout, minus the strip at the left edge the ISP crops away | ~54° × 43° | full height (1392 × 1080 of DJI's 1920 × 1080) |
+| `wide` | the sensor's full-width readout, minus the strip at the left edge the ISP crops away | ~54° × 43° | full height, 72 % of the width |
 
 The angles are measured against the raw sensor frames (±2°). The picture is centred and has
 no flickering edge. The vertical field stops at 43° because the camera pipeline accepts only 814
@@ -20,13 +20,10 @@ The setting **Full view if DJI's PiP is on** works with either mode:
 | `cameras` | the front cameras (DJI's layout) | the drone's picture with its OSD |
 | `drone` | the drone's picture with its OSD | the front cameras |
 
-It applies the next time Real View opens as PiP. It does not turn PiP on: with `stock` you choose
-PiP or 3D in DJI's own menu, with `wide` it is always PiP.
-
-DJI's Real View is either *PiP* or *3D* (one camera per eye, without the drone's picture). The
-wide picture has another scale than DJI's 3D calibration expects, so depth and size would be
-wrong: while `wide` is on, Real View always opens as PiP. Your own choice stays saved and counts
-again with `stock`.
+It applies the next time Real View opens as PiP. It does not turn PiP on: that, and the choice
+between 2D (one camera for both eyes) and 3D (a camera per eye), stays in DJI's own menu, and
+`wide` follows both. DJI turns 3D off when you turn PiP on. `wide` fits more into the same
+display, so things look smaller than they are, in 3D too.
 
 An earlier `full` mode (the whole readout, ~65° × 43°, shown smaller) is gone for now: the
 camera did not survive it in PiP. A saved `full` reads as `stock`.
@@ -40,8 +37,7 @@ To stop the double tap from opening Real View, use core.display's setting (Setti
 ## How it works
 
 ```
-setting changes / UI starts      rvw.c (in dji_glasses) starts bin/realview_wide;
-                                 view_type.c keeps Real View on PiP while wide is on
+setting changes / UI starts      rvw.c (in dji_glasses) starts bin/realview_wide
 bin/realview_wide (main.c)
   ├─ dji_camera3: restart it, inject realview_wide.so ~600 ms after it starts,
   │    camfov_arm(camera.conf)       camera.c: sensor mode + tables, before the sensor probe
@@ -60,9 +56,9 @@ bin/realview_wide (main.c)
   full-resolution ones: otherwise single frames start one row late, which swaps the Bayer pattern
   and tints the picture purple. Every patch checks the bytes it replaces first; the program
   refuses any build other than 10.00.67.17.
-- **Both cameras stay on (camera.c).** For PiP DJI switches to the left camera alone, and that
+- **Both cameras stay on (camera.c).** With PiP on DJI switches to the left camera alone, and that
   pipeline feeds the ISP straight from the sensor. The short lines have to be padded in memory
-  first, so nothing would come out: the patched camera keeps both on, as it does for 3D.
+  first, so nothing would come out: the patched camera keeps both on, as DJI does with PiP off.
 - **When the camera restarts (rvw.c, main.c).** DJI's media server crashes when the camera goes
   away under an open Real View or while it is connecting to a new camera. So a setting changed
   with Real View open waits until it closes, and a camera younger than 8 s is left alone first.
@@ -99,8 +95,8 @@ bin/realview_wide (main.c)
   with inotify (once a second only until DJI's libraries are hooked, or where inotify is refused).
   The modded UI is tgd's child, not an init service: its own restarts are not seen through the
   property, but tgd stops the program at every session end, and a new UI starts a new instance.
-- **Frame sizes (display.c).** PiP has 1920 × 1080 frames, 3D 1280 × 720 per eye, the swapped
-  view 640 × 360. The crop is given for 1280 × 720 and scaled to whatever frame the plane gets.
+- **Frame sizes (display.c).** Real View has 1920 × 1080 frames with PiP on, 1280 × 720 per eye
+  with PiP off, and 640 × 360 when swapped. The crop is given for 1280 × 720 and scaled to whatever frame the plane gets.
 
 Nothing is written outside the mod's run folder. A camera restart (the setting back to `stock`)
 or a power cycle undoes everything; nothing here touches a partition.
@@ -127,10 +123,9 @@ or a power cycle undoes everything; nothing here touches a partition.
 
 | file | what |
 |---|---|
-| `rvw.c` | preload in `dji_glasses`: starts the program at UI start and on a setting change |
+| `rvw.c` | preload in `dji_glasses`: starts the program at UI start and on a setting change, once Real View is closed |
 | `camera.c` | injected into `dji_camera3`: sensor tables, register list, port records, stream configs (plus diagnostic options for research) |
 | `display.c` | injected into `dji_media_server`: the Real View picture's crop, position and the swap |
-| `view_type.c` | in `dji_glasses`: Real View opens as PiP while `wide` is on; tells `rvw.c` when it is closed |
 | `main.c` | the program: modes, restarts, injection, watching |
 | `inject.c` | minimal aarch64 ptrace injector: remote `dlopen` + one call |
 | `contract.json` | the program's run-dir file names, the processes it watches, the tested build |
