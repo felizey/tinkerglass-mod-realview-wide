@@ -920,6 +920,30 @@ static void hook_vdev_format(void) {
     }
 }
 
+/*
+ * Real View with PiP on asks for the left camera alone, and that pipeline feeds the ISP straight
+ * from the sensor: no buffer to pad, so not a single frame of the short lines comes out. Keep
+ * the start-up group, both cameras, whose frames go through memory; the picture is the same.
+ */
+#define SERVICE_LIB "libdcam_camera_service_server.so"
+#define SET_GROUP "cam_event_handler_set_camera_group"
+static int g_group_hooked;
+
+static int camfov_set_group(void *handler, const uint8_t *group) {
+    static const uint8_t both[4] = {15, 16, 0, 0};
+    static int (*real)(void *, const uint8_t *);
+    if (!real) {
+        void *h = dlopen(SERVICE_LIB, RTLD_NOW | RTLD_NOLOAD);
+        real = h ? (int (*)(void *, const uint8_t *))dlsym(h, SET_GROUP) : NULL;
+    }
+    return real ? real(handler, group ? both : NULL) : -1;
+}
+
+/* The service library is loaded after the sensor's: arm_watch() waits for it. */
+static void hook_camera_group(void) {
+    if (g_on && !g_group_hooked) g_group_hooked = hook_import(SERVICE_LIB, SET_GROUP, (void *)camfov_set_group);
+}
+
 /* The stream-group configs are read by the framework's config parser, not by librcam,
  * and it sits in libraries that are DT_NEEDED (mapped before any injection). Point
  * every module that reads files at our pair of wrappers. */
@@ -963,10 +987,11 @@ static void *arm_watch(void *arg) {
         preload_sensor_lib();
         patch_if_loaded();
         patch_caminfo_if_loaded();
-        hook_stream_configs();
+        if (g_res) hook_stream_configs();
         hook_vdev_format();
+        hook_camera_group();
         int io_done = !(g_mmapdump[0] || g_vioctl || g_iotrace || g_expo || g_again >= 0 || g_fll || g_padzero || g_center || g_i2ctrace || g_ni2cset || g_ni2cafter || g_croptrace) || g_io_hooked;
-        if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) && io_done &&
+        if (g_fail || (g_lumap && g_patched && (g_cinfo || !g_ports) && io_done && g_group_hooked &&
                        (!g_res || (size_t)g_conf_hooks >= sizeof CONF_READERS / sizeof CONF_READERS[0])))
             break;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -977,8 +1002,8 @@ static void *arm_watch(void *arg) {
     }
     clock_gettime(CLOCK_MONOTONIC, &now);
     long ms = (now.tv_sec - t0.tv_sec) * 1000L + (now.tv_nsec - t0.tv_nsec) / 1000000L;
-    logf_("camfov: arming window closed after %ld ms: librcam %d, sensor %d, port info %d, failed %d",
-          ms, g_lumap, g_patched, g_cinfo, g_fail);
+    logf_("camfov: arming window closed after %ld ms: librcam %d, sensor %d, port info %d, both cameras %d, failed %d",
+          ms, g_lumap, g_patched, g_cinfo, g_group_hooked, g_fail);
     return NULL;
 }
 
@@ -1625,7 +1650,7 @@ __attribute__((visibility("default"))) int camfov_arm(const char *path) {
         logf_("camfov: librcam %d, sensor %d after the arm call: leaving the camera stock", g_lumap, g_patched);
         g_fail = 1;
     }
-    if (g_wait_ms > 0 && !g_fail && !(g_lumap && g_patched && (g_cinfo || !g_ports))) {
+    if (g_wait_ms > 0 && !g_fail) {
         pthread_t th;
         int rc = pthread_create(&th, NULL, arm_watch, NULL);
         if (rc == 0) pthread_detach(th);
